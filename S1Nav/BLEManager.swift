@@ -196,6 +196,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self?.publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru daftar aplikasi bisa dibaca.")
                 return
             }
+            guard self.listAppsReplied else {
+                self.logThrottled("listbusy", "Baca daftar aplikasi masih berjalan, tap berulang diabaikan.")
+                return
+            }
             self.log("→ [diag] Minta daftar aplikasi watch (20/0 bare, read-only)…")
             self.publishInstallStatus("Membaca daftar aplikasi watch (20/0)…")
             self.listAppsReplied = false
@@ -205,6 +209,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 guard let self, self.sessionGeneration == generation,
                       self.phaseInternal == .authenticated, !self.listAppsReplied
                 else { return }
+                self.listAppsReplied = true
                 self.log("← [diag] 20/0 TIDAK dijawab watch dalam 10 detik. Type 20 mungkin tidak didukung firmware S1 reguler ini, atau butuh payload lain. Screenshot log ini kirim ke Ben.")
                 self.publishInstallStatus("Watch tidak menjawab daftar aplikasi (20/0) dalam 10 detik. Install Maps tetap bisa dicoba; screenshot log [diag] kirim ke Ben.")
             }
@@ -673,10 +678,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 canRemove: (info.varints[4] ?? 0) != 0,
                 sha: info.blobs[2] ?? Data()))
         }
-        log("← Daftar aplikasi watch: \(apps.count) aplikasi\(apps.isEmpty ? " (kosong/tidak terbaca — lihat [diag] di atas)" : ": " + apps.map { "\($0.name) v\($0.versionCode)" }.joined(separator: ", ")).")
+        log("← Daftar aplikasi watch: \(apps.count) aplikasi pihak ketiga\(apps.isEmpty ? " (normal — Maps belum terinstall)" : ": " + apps.map { "\($0.name) v\($0.versionCode)" }.joined(separator: ", ")).")
         publishInstallStatus(apps.isEmpty
-            ? "Daftar aplikasi kosong/tidak terbaca dari watch. Screenshot log [diag] kirim ke Ben."
-            : "Daftar aplikasi terbaca: \(apps.count) aplikasi.")
+            ? "0 aplikasi pihak ketiga terinstall di watch. Normal — Maps belum terinstall, lanjut Install Maps."
+            : "Daftar aplikasi terbaca: \(apps.count) aplikasi pihak ketiga.")
         DispatchQueue.main.async { [weak self] in self?.watchApps = apps }
     }
 
