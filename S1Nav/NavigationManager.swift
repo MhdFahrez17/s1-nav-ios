@@ -30,6 +30,10 @@ final class NavigationManager: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(vibrateBeforeTurn, forKey: "vibrateBeforeTurn") }
     }
 
+    /// Diisi S1NavApp: jalur BLE langsung tahap 2 (kalau sudah auth,
+    /// belokan dikirim ke watch tanpa Mi Fitness).
+    weak var ble: BLEManager?
+
     private let locationManager = CLLocationManager()
     private var route: MKRoute?
     private var simulationTimer: Timer?
@@ -161,6 +165,13 @@ final class NavigationManager: NSObject, ObservableObject {
         guard force || currentStepIndex != lastSentStepIndex else { return }
         lastSentStepIndex = currentStepIndex
         guard !muteNotifications else { return }
+        let formatted = NotificationSender.formatted(step: step, nextStep: nextStep,
+                                                     style: screenStyle,
+                                                     remainingMeters: remainingDistance)
+        if ble?.sendTurnNotification(title: formatted.title, body: formatted.body) == true {
+            statusMessage = "Belokan terkirim ke watch via BLE langsung."
+            return
+        }
         NotificationSender.send(step: step, nextStep: nextStep, style: screenStyle,
                                 remainingMeters: remainingDistance,
                                 vibrate: vibrateBeforeTurn)

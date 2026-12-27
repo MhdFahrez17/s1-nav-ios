@@ -110,7 +110,7 @@ watch-s1-nav-ios/
     ├── Models.swift          # ScreenStyle, TransportMode, NavStep
     ├── NavigationManager.swift  # MapKit search/rute, CoreLocation, simulasi
     ├── NotificationSender.swift # tahap 1: local notification terformat
-    ├── BLEManager.swift      # tahap 2: scan/connect/discover FE95 + TODO handshake
+    ├── BLEManager.swift      # tahap 2: retrieve connected + scan, auth V1, notifikasi BLE
     ├── KeychainStore.swift   # simpan auth key lokal
     ├── Info.plist            # izin Bluetooth/Lokasi, background modes
     └── Assets.xcassets/
@@ -128,3 +128,20 @@ watch-s1-nav-ios/
 
 Tidak ada kode Gadgetbridge (AGPL) yang disalin ke project ini; implementasi
 ditulis dari nol berdasarkan fakta protokol di atas.
+
+## Tahap 2 — BLE langsung (v0.2)
+
+Tab **BLE langsung**: import auth key dari folder Mi Fitness (Files >
+On My iPhone > Mi Fitness, key disimpan di Keychain, tidak ditampilkan),
+lalu **Cari Watch S1** (mengambil watch yang sudah terhubung di iOS via
+`retrieveConnectedPeripherals`, scan hanya fallback), lalu
+**Connect + Tes**: discover FE95, auth V1 (0051/0052/0053, AES-CCM),
+kirim notifikasi belokan terenkripsi langsung ke watch tanpa Mi Fitness.
+Selama sesi BLE aktif Mi Fitness tidak bisa sync bersamaan — tutup
+Mi Fitness dulu, dan tap **Lepas channel** selesai navigasi.
+Jangan unpair/reset watch (auth key berubah).
+
+Fakta protokol V1 dari Freeband (MIT, github.com/cobanov/freeband),
+terverifikasi di Watch S1 Active firmware 1.4.174; implementasi Swift
+di `S1Nav/XiaomiProtocol.swift` ditulis sendiri untuk app ini.
+Rencana app maps di watch: `docs/WATCH-MAPS-PLAN.md`.

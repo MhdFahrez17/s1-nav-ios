@@ -54,3 +54,45 @@ enum KeychainStore {
         return k.allSatisfy { $0.isHexDigit }
     }
 }
+
+extension KeychainStore {
+    /// Semua kandidat auth key (Mi Fitness bisa menyimpan key binding lama
+    /// di samping yang baru). Disimpan koma-terpisah di item yang sama.
+    static func loadAuthKeys() -> [String] {
+        guard let stored = loadAuthKey() else { return [] }
+        return stored.split(separator: ",").map(String.init)
+            .filter { isValidAuthKeyFormat($0) }
+    }
+
+    static func saveAuthKeys(_ keys: [String]) -> Bool {
+        var unique: [String] = []
+        for key in keys.map({ $0.lowercased() }) where isValidAuthKeyFormat(key) && !unique.contains(key) {
+            unique.append(key)
+        }
+        guard !unique.isEmpty else { return false }
+        return saveAuthKey(unique.joined(separator: ","))
+    }
+
+    /// Key yang berhasil auth dipindah ke depan supaya dicoba duluan.
+    static func promoteAuthKey(_ key: String) {
+        var keys = loadAuthKeys()
+        keys.removeAll { $0 == key.lowercased() }
+        keys.insert(key.lowercased(), at: 0)
+        _ = saveAuthKeys(keys)
+    }
+
+    static func hexData(_ hex: String) -> Data? {
+        var k = hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if k.hasPrefix("0x") { k.removeFirst(2) }
+        guard k.count == 32, k.allSatisfy(\.isHexDigit) else { return nil }
+        var out = Data()
+        var index = k.startIndex
+        while index < k.endIndex {
+            let next = k.index(index, offsetBy: 2)
+            guard let byte = UInt8(k[index..<next], radix: 16) else { return nil }
+            out.append(byte)
+            index = next
+        }
+        return out
+    }
+}

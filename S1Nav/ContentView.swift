@@ -1,5 +1,6 @@
 import SwiftUI
 import MapKit
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     var body: some View {
@@ -106,55 +107,54 @@ struct NavigationTab: View {
     }
 }
 
-// MARK: - Tab BLE langsung (tahap 2, kerangka)
+// MARK: - Tab BLE langsung (tahap 2)
 
 struct BLEView: View {
     @EnvironmentObject var ble: BLEManager
     @State private var authKeyInput = ""
     @State private var authKeyStatus = ""
+    @State private var showFolderPicker = false
+    @State private var foundKeys: [AuthKeyImport.FoundKey] = []
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Koneksi BLE langsung (tahap 2)") {
-                    Text("Scan service Xiaomi FE95. Watch harus dekat dan Bluetooth nyala. " +
-                         "Catatan: selama Watch S1 masih terhubung ke Mi Fitness, dia mungkin " +
-                         "tidak muncul di scan / tidak bisa di-connect app lain.")
+                Section("1. Auth key") {
+                    Text(ble.hasAuthKey
+                         ? "Auth key tersimpan di Keychain iPhone ini (tidak ditampilkan)."
+                         : "Belum ada auth key. Import dari folder Mi Fitness di Files, atau isi manual.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    if ble.isScanning {
-                        Button("Berhenti scan") { ble.stopScan() }
-                    } else {
-                        Button("Scan Watch S1 (FE95)") { ble.startScan() }
-                    }
-                    if let name = ble.connectedName {
-                        HStack {
-                            Text("Terhubung: \(name)")
-                            Spacer()
-                            Button("Putus", role: .destructive) { ble.disconnect() }
-                        }
-                    }
-                    ForEach(ble.discovered) { device in
+                    Button("Import dari folder Mi Fitness…") { showFolderPicker = true }
+                    Text("Di Files pilih On My iPhone > Mi Fitness. Key dibaca di iPhone ini saja, disimpan ke Keychain, tidak dikirim ke mana pun. Jangan unpair/reset watch dari Mi Fitness, key bisa berubah.")
+                        .font(.footnote).foregroundStyle(.orange)
+                    ForEach(foundKeys) { key in
                         HStack {
                             VStack(alignment: .leading) {
-                                Text(device.name)
-                                Text("RSSI \(device.rssi)").font(.caption).foregroundStyle(.secondary)
+                                Text(key.deviceName)
+                                Text(key.masked).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("Connect") { ble.connect(device) }
+                            Button("Pakai key ini") {
+                                if KeychainStore.saveAuthKeys([key.hex] + KeychainStore.loadAuthKeys()) {
+                                    authKeyStatus = "Key \(key.masked) tersimpan di Keychain."
+                                    foundKeys = []
+                                    ble.refreshAuthKeyState()
+                                } else {
+                                    authKeyStatus = "Gagal menyimpan ke Keychain."
+                                }
+                            }
                         }
                     }
-                }
-
-                Section("Auth key (disimpan lokal di Keychain)") {
-                    SecureField("32 karakter hex", text: $authKeyInput)
+                    SecureField("Atau isi manual: 32 karakter hex", text: $authKeyInput)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Button("Simpan auth key") {
+                    Button("Simpan auth key manual") {
                         if KeychainStore.isValidAuthKeyFormat(authKeyInput) {
-                            authKeyStatus = KeychainStore.saveAuthKey(authKeyInput)
+                            authKeyStatus = KeychainStore.saveAuthKeys([authKeyInput] + KeychainStore.loadAuthKeys())
                                 ? "Tersimpan di Keychain iPhone ini."
                                 : "Gagal menyimpan ke Keychain."
                             authKeyInput = ""
+                            ble.refreshAuthKeyState()
                         } else {
                             authKeyStatus = "Format salah: harus 32 karakter hex."
                         }
@@ -162,25 +162,47 @@ struct BLEView: View {
                     Button("Hapus auth key tersimpan", role: .destructive) {
                         KeychainStore.deleteAuthKey()
                         authKeyStatus = "Auth key dihapus dari Keychain."
+                        ble.refreshAuthKeyState()
                     }
                     if !authKeyStatus.isEmpty {
                         Text(authKeyStatus).font(.footnote).foregroundStyle(.secondary)
                     }
-                    Text(KeychainStore.loadAuthKey() == nil
-                         ? "Belum ada auth key tersimpan."
-                         : "Ada auth key tersimpan (tidak ditampilkan).")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Text("Jangan kirim auth key lewat chat ke siapa pun. " +
-                         "Cara dapatnya ada di README. Jangan unpair watch dari Mi Fitness, " +
-                         "key bisa jadi tidak berlaku.")
-                        .font(.footnote).foregroundStyle(.orange)
                 }
 
-                Section("Status jujur tahap 2") {
-                    Text("Scan + connect + daftar service/karakteristik: jalan. " +
-                         "Auth handshake + kirim notifikasi/getar lewat BLE: BELUM diimplementasikan. " +
-                         "Untuk tes kirim ke watch sekarang, pakai tombol tes di tab Pengaturan band.")
+                Section("2. Connect + auth + tes notifikasi") {
+                    Text("Tutup Mi Fitness sepenuhnya dulu (swipe dari App Switcher), jangan unpair. Watch yang terhubung ke iPhone tidak muncul di scan, jadi app mengambilnya dari koneksi iOS. Selama S1 Nav memegang channel, Mi Fitness tidak bisa sync; tap Lepas channel untuk mengembalikan.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    if ble.isScanning {
+                        Button("Berhenti scan") { ble.stopScan() }
+                    } else {
+                        Button("Cari Watch S1") { ble.findWatch() }
+                    }
+                    ForEach(ble.discovered) { device in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(device.name)
+                                Text(device.detail).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Connect + Tes") { ble.connectAuthenticateAndTest(device) }
+                                .disabled(!ble.hasAuthKey)
+                        }
+                    }
+                    if let name = ble.connectedName {
+                        Text("Terhubung: \(name)").font(.footnote)
+                    }
+                    Text(statusText).font(.footnote).foregroundStyle(.secondary)
+                    if ble.isAuthenticated {
+                        Button("Kirim tes belokan lagi") {
+                            ble.sendTurnNotification(title: "⬅️ 80 m",
+                                                     body: "Belok kiri ke Jl. Braga\nTes BLE langsung S1 Nav")
+                        }
+                    }
+                    if ble.connectedName != nil || ble.isAuthenticated {
+                        Button("Lepas channel (balikkan ke Mi Fitness)", role: .destructive) {
+                            ble.releaseChannel()
+                        }
+                    }
                 }
 
                 if !ble.logLines.isEmpty {
@@ -193,6 +215,33 @@ struct BLEView: View {
             }
             .navigationTitle("BLE langsung")
             .onAppear { ble.start() }
+            .fileImporter(isPresented: $showFolderPicker,
+                          allowedContentTypes: [.folder, .data],
+                          allowsMultipleSelection: false) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    do {
+                        foundKeys = try AuthKeyImport.load(from: url)
+                        authKeyStatus = "Ketemu \(foundKeys.count) key. Pilih yang untuk Watch S1 kamu."
+                    } catch {
+                        authKeyStatus = error.localizedDescription
+                    }
+                case .failure(let error):
+                    authKeyStatus = "Pilih folder gagal: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private var statusText: String {
+        switch ble.phase {
+        case .idle: return "Status: siap."
+        case .searching: return "Status: scan FE95…"
+        case .connecting: return "Status: connect + discover karakteristik…"
+        case .authenticating: return "Status: auth handshake…"
+        case .authenticated: return "Status: ✅ auth berhasil, channel dipegang S1 Nav."
+        case .failed(let message): return "Status: gagal — \(message)"
         }
     }
 }
