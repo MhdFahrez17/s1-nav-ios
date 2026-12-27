@@ -171,11 +171,12 @@ enum RPKCommands {
 
     /// fileType 64 = RPK, 16 = watchface. Type 32 (firmware) tidak pernah
     /// dikirim dari app ini.
-    static func prepareUpload(fileType: UInt64, md5: Data, size: Int) -> Data {
+    static func prepareUpload(fileType: UInt64, md5: Data, size: Int, compressMode: UInt64? = nil) -> Data {
         var request = PBWriter()
         request.varint(1, fileType)
         request.bytes(2, md5)
         request.varint(3, UInt64(size))
+        if let compressMode { request.varint(4, compressMode) }
         var upload = PBWriter()
         upload.message(1, request)
         return command(type: 22, subtype: 0, payloadField: 24, payload: upload)

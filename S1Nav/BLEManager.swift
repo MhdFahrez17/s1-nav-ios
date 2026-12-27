@@ -130,6 +130,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var installTimeout: DispatchWorkItem?
     private var listAppsReplied = true
     private var prepareAttempts = 0
+    private var uploadVariant = 0
+    private var expectedSliceLength: Int?
     private var lastTurnKey = ""
     private var lastTurnAt = Date.distantPast
     // True selama install berjalan: notifikasi belokan ditahan supaya
@@ -677,6 +679,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         installFileData = package.data
         installFileType = 64
         prepareAttempts = 0
+        uploadVariant = 0
+        expectedSliceLength = nil
         installStage = .waitPrepare
         publishInstalling(true)
         publishInstallProgress(0)
@@ -784,10 +788,32 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             abortInstall("Watch menolak prepare install (status \(signed(status))). Mungkin versi sama/lebih rendah atau aplikasi sudah ada.")
             return
         }
+        expectedSliceLength = start.varints[2].map { Int($0) }
+        sendUploadPrepareVariant(package)
+    }
+
+    /// Varian 22/0 dicoba berurutan kalau watch membalas status100!=0
+    /// tanpa ack (terbukti di S1 reguler 18.15 WIB: status100=1).
+    /// 0: md5 raw, size=file (spec Gadgetbridge)
+    /// 1: md5 raw, size=mass buffer total (file+26)
+    /// 2: md5 hex string, size=file
+    /// 3: md5 hex string, size=mass buffer total
+    /// 4: md5 raw, size=file, +field4 support_compress_mode=0 eksplisit
+    private func sendUploadPrepareVariant(_ package: RPKPackage) {
         installStage = .waitUploadAck
-        publishInstallStatus("Prepare OK, minta izin upload file…")
-        log("→ [stage 2/4] Data-upload prepare 22/0 type 64, size \(package.data.count), md5 raw 16B…")
-        sendCommand(RPKCommands.prepareUpload(package))
+        publishInstallStatus("Prepare OK, minta izin upload file (varian \(uploadVariant + 1)/5)…")
+        enableUploadChannel()
+        let notifying = uploadCharacteristic?.isNotifying ?? false
+        let bufferSize = package.data.count + 26
+        let hex = package.md5.map { String(format: "%02x", $0) }.joined()
+        log("→ [stage 2/4] Data-upload prepare 22/0 varian \(uploadVariant + 1)/5 type 64, 0055 notify=\(notifying), expected_slice=\(expectedSliceLength.map(String.init) ?? "-")…")
+        switch uploadVariant {
+        case 0: sendCommand(RPKCommands.prepareUpload(fileType: 64, md5: package.md5, size: package.data.count))
+        case 1: sendCommand(RPKCommands.prepareUpload(fileType: 64, md5: package.md5, size: bufferSize))
+        case 2: sendCommand(RPKCommands.prepareUpload(fileType: 64, md5: Data(hex.utf8), size: package.data.count))
+        case 3: sendCommand(RPKCommands.prepareUpload(fileType: 64, md5: Data(hex.utf8), size: bufferSize))
+        default: sendCommand(RPKCommands.prepareUpload(fileType: 64, md5: package.md5, size: package.data.count, compressMode: 0))
+        }
         armInstallTimeout(seconds: 20, message: "Watch tidak menjawab prepare upload (22/0).")
     }
 
@@ -800,7 +826,19 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         let ack = command.message(24)?.message(2)
         log("← [diag] Upload ack 22/0 raw \(raw.count)B, status100=\(command.varints[100].map { signed($0) } ?? "-"), dataUpload{\(fieldSummary(command.message(24)))}, ack{\(fieldSummary(ack))}")
         guard let ack else {
-            abortInstall("Balasan upload (22/0) tidak berisi dataUploadAck. Screenshot log [diag] ini kirim ke Ben.")
+            // Watch menolak bentuk 22/0 ini (status100!=0, tanpa ack).
+            // Coba varian berikutnya; prepare 20/1 diulang dulu karena
+            // state prepare mungkin sudah terpakai.
+            if installFileType == 64, uploadVariant < 4, let package = installPackage {
+                uploadVariant += 1
+                prepareAttempts = 0
+                installStage = .waitPrepare
+                log("[diag] 22/0 varian ditolak watch (status100=\(command.varints[100].map { signed($0) } ?? "-")). Ulang prepare 20/1 lalu varian \(uploadVariant + 1)/5…")
+                publishInstallStatus("Upload prepare ditolak, coba varian \(uploadVariant + 1)/5…")
+                sendPrepareWhenChannelFree(attempt: 1)
+            } else {
+                abortInstall("Balasan upload (22/0) tidak berisi dataUploadAck setelah semua varian. Screenshot log [diag] ini kirim ke Ben.")
+            }
             return
         }
         // Proto2: errno optional absen = default 0 = siap upload.
@@ -819,7 +857,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             abortInstall("Watch minta resume di offset \(resume); versi ini belum mendukung resume, install dibatalkan dengan aman. Coba lagi dari awal.")
             return
         }
-        let size = chunkSize ?? 2048
+        let size = chunkSize ?? expectedSliceLength ?? 2048
         guard size > 16 else {
             abortInstall("chunkSize dari watch tidak masuk akal (\(size)), install dibatalkan.")
             return
