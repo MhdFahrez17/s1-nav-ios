@@ -14,7 +14,8 @@ struct ContentView: View {
             WatchAppsView()
                 .tabItem { Label("Aplikasi watch", systemImage: "square.grid.2x2") }
         }
-        .tint(.blue)
+        .tint(.cyan)
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -22,6 +23,7 @@ struct ContentView: View {
 
 struct NavigationTab: View {
     @EnvironmentObject var nav: NavigationManager
+    @EnvironmentObject var ble: BLEManager
     @State private var mode: TransportMode = .jalanKaki
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var followUser = true
@@ -42,6 +44,15 @@ struct NavigationTab: View {
                     }
                     .frame(height: 320)
                     .listRowInsets(EdgeInsets())
+                    HStack {
+                        Label(ble.isAuthenticated ? "Watch terhubung" : "Watch belum terhubung",
+                              systemImage: ble.isAuthenticated ? "applewatch.radiowaves.left.and.right" : "applewatch.slash")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(ble.isAuthenticated ? Color.green.opacity(0.25) : Color.gray.opacity(0.25),
+                                        in: Capsule())
+                        Spacer()
+                    }
                     HStack {
                         Button(followUser ? "Mengikuti lokasiku" : "Pusatkan ke lokasiku") {
                             followUser = true
@@ -350,11 +361,11 @@ struct WatchAppsView: View {
                     }
                 }
                 Section("Aplikasi bawaan S1 Nav") {
-                    Button("Install Kalkulator ke watch") {
+                    Button("Install Kalkulator ke watch", systemImage: "plusminus") {
                         ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
                     }
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
-                    Button("Install S1 Nav Maps ke watch") {
+                    Button("Install S1 Nav Maps ke watch", systemImage: "map") {
                         ble.installBundledApp(resource: "S1NavMaps.rpk.b64", displayName: "S1 Nav Maps")
                     }
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
@@ -394,7 +405,7 @@ struct WatchAppsView: View {
                     }
                 }
                 Section("Terinstall di watch") {
-                    Button("Baca daftar aplikasi (read-only)") { ble.listWatchApps() }
+                    Button("Baca daftar aplikasi (read-only)", systemImage: "list.bullet") { ble.listWatchApps() }
                         .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     if ble.watchApps.isEmpty {
                         Text("Belum dibaca, atau watch melaporkan kosong.")
