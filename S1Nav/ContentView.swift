@@ -370,6 +370,16 @@ struct WatchAppsView: View {
                         ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
                     }
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    HStack {
+                        Label("Musik (music player)", systemImage: "music.note")
+                        Spacer()
+                        Text("Segera").font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Label("Kalender", systemImage: "calendar")
+                        Spacer()
+                        Text("Segera").font(.caption).foregroundStyle(.secondary)
+                    }
                     Button("Pilih file .rpk dari Files…") { showRpkPicker = true }
                         .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Text("Urutan: baca daftar aplikasi dulu (read-only), lalu Install Maps ke Watch S1. Kalkulator cuma tes kecil opsional. Layar iPhone tetap nyala + watch dekat selama upload.")
