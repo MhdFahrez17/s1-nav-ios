@@ -1,0 +1,54 @@
+name: Build S1Nav IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project S1Nav.xcodeproj \
+            -scheme S1Nav \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Package IPA
+        run: |
+          APP_PATH=$(find build -type d -name "S1Nav.app" | head -n 1)
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r S1Nav.ipa Payload
+          ls -lh S1Nav.ipa
+          unzip -l S1Nav.ipa | head -n 50
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: S1Nav-ipa
+          path: S1Nav.ipa
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: S1 Nav build ${{ github.run_number }}
+          body: Unsigned IPA for AltStore signing.
+          files: S1Nav.ipa
