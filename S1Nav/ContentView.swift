@@ -269,8 +269,7 @@ struct BLEView: View {
                     Text(statusText).font(.footnote).foregroundStyle(.secondary)
                     if ble.isAuthenticated {
                         Button("Kirim tes belokan lagi") {
-                            ble.sendTurnNotification(title: "⬅️ 80 m",
-                                                     body: "Belok kiri ke Jl. Braga\nTes BLE langsung S1 Nav")
+                            ble.sendTestNotification()
                         }
                     }
                     Button(ble.phase.isBusy

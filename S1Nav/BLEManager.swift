@@ -183,7 +183,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.pendingAfterAuth = [XiaomiAuth.notificationCommand(
                 id: self.notificationCounter, appName: "S1 Nav",
                 title: "➡️ 120 m",
-                body: "Belok kanan ke Jl. Asia Afrika\nTes BLE langsung S1 Nav")]
+                body: "Belok kanan ke Jl. Asia Afrika\nTes BLE langsung S1 Nav #\(self.notificationCounter)")]
             self.connectOnQueue(device)
         }
     }
@@ -216,6 +216,23 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.logThrottled("turn", "→ Notifikasi belokan terkirim via BLE: \(title)", interval: 2)
         }
         return true
+    }
+
+    /// Tes manual: SELALU terkirim, bypass dedup 30 detik navigasi.
+    /// Konten unik per tap (nomor urut) supaya watch tidak menganggap
+    /// notifikasi yang sama dan menyembunyikannya (bug 22.55 WIB:
+    /// tes hanya muncul sekali). ID juga unik per tap.
+    func sendTestNotification() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else { return }
+            self.notificationCounter &+= 1
+            let n = self.notificationCounter
+            self.sendCommand(XiaomiAuth.notificationCommand(
+                id: n, appName: "S1 Nav",
+                title: "⬅️ 80 m (tes #\(n))",
+                body: "Belok kiri ke Jl. Braga\nTes BLE langsung S1 Nav #\(n)"))
+            self.log("→ Notifikasi tes manual #\(n) terkirim (bypass dedup).")
+        }
     }
 
     // MARK: - Aplikasi watch (.rpk)
