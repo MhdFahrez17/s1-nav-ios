@@ -826,9 +826,17 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         let ack = command.message(24)?.message(2)
         log("← [diag] Upload ack 22/0 raw \(raw.count)B, status100=\(command.varints[100].map { signed($0) } ?? "-"), dataUpload{\(fieldSummary(command.message(24)))}, ack{\(fieldSummary(ack))}")
         guard let ack else {
-            // Watch menolak bentuk 22/0 ini (status100!=0, tanpa ack).
-            // Coba varian berikutnya; prepare 20/1 diulang dulu karena
-            // state prepare mungkin sudah terpakai.
+            // Stock Mi Fitness (analisis APK 27 Des): Mass prepare
+            // yang balas error 1 (NOT_SUPPORT) bukan fatal — sender
+            // lanjut chunking dengan segmentLength dari prepare 20/1
+            // (expected_slice_length) dari offset 0. Di S1 reguler
+            // 22/0 selalu balas status100=1 tanpa ack untuk semua
+            // varian md5/size, jadi ikuti fallback stock itu.
+            if command.varints[100] == 1 {
+                log("[diag] 22/0 status100=1 (NOT_SUPPORT) — fallback stock: langsung upload chunk 0055, segmentLength=\(expectedSliceLength ?? 4000).")
+                startUpload(fileData: fileData, chunkSize: expectedSliceLength ?? 4000)
+                return
+            }
             if installFileType == 64, uploadVariant < 4, let package = installPackage {
                 uploadVariant += 1
                 prepareAttempts = 0
@@ -857,7 +865,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             abortInstall("Watch minta resume di offset \(resume); versi ini belum mendukung resume, install dibatalkan dengan aman. Coba lagi dari awal.")
             return
         }
-        let size = chunkSize ?? expectedSliceLength ?? 2048
+        startUpload(fileData: fileData, chunkSize: chunkSize ?? expectedSliceLength ?? 2048)
+    }
+
+    private func startUpload(fileData: Data, chunkSize size: Int) {
         guard size > 16 else {
             abortInstall("chunkSize dari watch tidak masuk akal (\(size)), install dibatalkan.")
             return
