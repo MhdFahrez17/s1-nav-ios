@@ -39,7 +39,7 @@ enum TransportMode: String, CaseIterable, Identifiable {
     var mkType: MKDirectionsTransportType {
         switch self {
         case .jalanKaki: return .walking
-        case .sepeda: return .cycling
+        case .sepeda: return .walking
         case .mobil: return .automobile
         }
     }
