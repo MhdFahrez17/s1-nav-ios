@@ -352,6 +352,14 @@ struct XiaomiV1Channel {
     init(maxWrite: Int = 244) { self.maxWrite = maxWrite }
 
     var isReceiving: Bool { expectedSlices > 0 }
+    /// True kalau ada pesan keluar dalam penerbangan / antrean.
+    var isBusy: Bool { inFlight != nil || !queue.isEmpty }
+    /// Buang pesan antrean yang belum terkirim (bukan yang in-flight).
+    mutating func dropQueued() -> Int {
+        let count = queue.count
+        queue = []
+        return count
+    }
     private var writeSize: Int { max(maxWrite, 20) }
 
     /// Watch menerima auth: mulai enkripsi, counter dari 1, buang antrean.

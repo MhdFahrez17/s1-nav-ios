@@ -129,6 +129,13 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var uploadIndex = 0
     private var installTimeout: DispatchWorkItem?
     private var listAppsReplied = true
+    private var prepareAttempts = 0
+    private var lastTurnKey = ""
+    private var lastTurnAt = Date.distantPast
+    // True selama install berjalan: notifikasi belokan ditahan supaya
+    // prepare/upload jadi satu-satunya pesan dalam penerbangan.
+    private var installActiveFlag = false
+    var isInstallActive: Bool { installActiveFlag }
 
     private var packetWindowStart = Date.distantPast
     private var packetsInWindow = 0
@@ -178,8 +185,25 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     @discardableResult
     func sendTurnNotification(title: String, body: String) -> Bool {
         guard isAuthenticated else { return false }
+        // Selama install .rpk/watchface, tahan notifikasi belokan:
+        // spam notifikasi tiap beberapa detik bersaing dengan prepare
+        // 20/1 di channel yang sama (timeout 18.15 WIB, 0.2.14).
+        // Return true supaya tidak jatuh ke notifikasi lokal iPhone.
+        if installActiveFlag { return true }
         bleQueue.async { [weak self] in
             guard let self, self.phaseInternal == .authenticated else { return }
+            guard self.installStage == .idle else {
+                self.logThrottled("turnhold", "Notifikasi belokan ditahan selama install aplikasi watch.")
+                return
+            }
+            // Dedup: belokan yang sama tidak dikirim ulang dalam 30 detik.
+            let key = title + "|" + body
+            if key == self.lastTurnKey, Date().timeIntervalSince(self.lastTurnAt) < 30 {
+                self.logThrottled("turndedup", "Notifikasi belokan sama dalam 30 detik, dilewati (anti-spam).")
+                return
+            }
+            self.lastTurnKey = key
+            self.lastTurnAt = Date()
             self.notificationCounter &+= 1
             self.sendCommand(XiaomiAuth.notificationCommand(
                 id: self.notificationCounter, appName: "S1 Nav", title: title, body: body))
@@ -274,7 +298,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.publishInstallStatus("Menyiapkan install watchface \(fileName) (belum terverifikasi di S1)…")
             self.log("→ Watchface prepare 4/4: id \(faceId), \(data.count) byte")
             self.sendCommand(RPKCommands.prepareWatchface(id: faceId, size: data.count))
-            self.armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare watchface (4/4).")
+            self.armInstallTimeout(seconds: 20, message: "Watch tidak menjawab prepare watchface (4/4).")
         }
     }
 
@@ -433,6 +457,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         let type = command.varints[1] ?? 0
         let subtype = command.varints[2] ?? 0
+        if installStage != .idle {
+            log("← [diag] Command masuk saat install: \(type)/\(subtype) (\(body.count) byte, status100=\(command.varints[100].map { signed($0) } ?? "-"))")
+        }
         switch (type, subtype) {
         case (1, 26):
             guard phaseInternal == .authenticating else {
@@ -649,13 +676,46 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         installFileName = package.name
         installFileData = package.data
         installFileType = 64
+        prepareAttempts = 0
         installStage = .waitPrepare
         publishInstalling(true)
         publishInstallProgress(0)
         publishInstallStatus("Menyiapkan install \(package.name) v\(package.versionCode) (\(package.data.count) byte)…")
-        log("→ [stage 1/4] Install prepare 20/1: \(package.package) v\(package.versionCode), \(package.data.count) byte")
+        log("Install dimulai: notifikasi belokan ditahan sampai install selesai/gagal.")
+        // Buang antrean perintah non-install (mis. notifikasi belokan
+        // yang belum terkirim) supaya prepare jadi satu-satunya pesan.
+        let dropped = dropQueuedCommands()
+        if dropped > 0 { log("[diag] \(dropped) perintah antrean dibuang sebelum prepare (anti-spam).") }
+        // Baca daftar aplikasi dulu (20/0, read-only, terbukti dijawab
+        // watch): membangunkan layanan type 20 sebelum prepare.
+        // Balasan 20/0 memicu prepare; kalau tidak dijawab 6 detik,
+        // prepare tetap dikirim (timeout di bawah).
+        log("→ [stage 0/4] Baca daftar aplikasi 20/0 sebelum prepare…")
+        listAppsReplied = false
+        sendCommand(RPKCommands.listApps())
+        armInstallTimeout(seconds: 6, message: "__list_before_prepare__")
+    }
+
+    /// Kirim prepare 20/1 setelah channel 0052 kosong (sole in-flight).
+    private func sendPrepareWhenChannelFree(attempt: Int) {
+        guard installStage == .waitPrepare, let package = installPackage else { return }
+        if channels[Self.v1Write]?.isBusy == true {
+            bleQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.sendPrepareWhenChannelFree(attempt: attempt)
+            }
+            return
+        }
+        prepareAttempts = attempt
+        log("→ [stage 1/4] Install prepare 20/1 (percobaan \(attempt)/2): \(package.package) v\(package.versionCode), \(package.data.count) byte")
         sendCommand(RPKCommands.prepareInstall(package))
-        armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare install (20/1).")
+        armInstallTimeout(seconds: 20, message: "__prepare_timeout__")
+    }
+
+    private func dropQueuedCommands() -> Int {
+        guard var channel = channels[Self.v1Write] else { return 0 }
+        let dropped = channel.dropQueued()
+        channels[Self.v1Write] = channel
+        return dropped
     }
 
     private func handleAppList(_ command: PBMessage, raw: Data) {
@@ -683,6 +743,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             ? "0 aplikasi pihak ketiga terinstall di watch. Normal — Maps belum terinstall, lanjut Install Maps."
             : "Daftar aplikasi terbaca: \(apps.count) aplikasi pihak ketiga.")
         DispatchQueue.main.async { [weak self] in self?.watchApps = apps }
+        if installStage == .waitPrepare, prepareAttempts == 0 {
+            installTimeout?.cancel()
+            sendPrepareWhenChannelFree(attempt: 1)
+        }
     }
 
     /// Ringkasan field protobuf untuk log diagnostik (tanpa isi blob:
@@ -724,7 +788,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstallStatus("Prepare OK, minta izin upload file…")
         log("→ [stage 2/4] Data-upload prepare 22/0 type 64, size \(package.data.count), md5 raw 16B…")
         sendCommand(RPKCommands.prepareUpload(package))
-        armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare upload (22/0).")
+        armInstallTimeout(seconds: 20, message: "Watch tidak menjawab prepare upload (22/0).")
     }
 
     private func handleUploadAck(_ command: PBMessage, raw: Data) {
@@ -838,7 +902,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             fileType: 16,
             md5: Data(Insecure.MD5.hash(data: data)),
             size: data.count))
-        armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare upload watchface (22/0).")
+        armInstallTimeout(seconds: 20, message: "Watch tidak menjawab prepare upload watchface (22/0).")
     }
 
     private func handleWatchfaceResult(_ command: PBMessage, raw: Data) {
@@ -874,6 +938,21 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         installTimeout?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.installStage != .idle else { return }
+            if message == "__list_before_prepare__" {
+                self.log("[diag] 20/0 sebelum prepare tidak dijawab 6 detik; lanjut prepare 20/1 tetap.")
+                self.listAppsReplied = true
+                self.sendPrepareWhenChannelFree(attempt: 1)
+                return
+            }
+            if message == "__prepare_timeout__" {
+                if self.prepareAttempts < 2 {
+                    self.log("[diag] Prepare 20/1 tidak dijawab 20 detik; coba sekali lagi (aman, belum ada byte file terkirim).")
+                    self.sendPrepareWhenChannelFree(attempt: 2)
+                } else {
+                    self.abortInstall("Watch tidak menjawab prepare install (20/1) setelah 2 percobaan. Screenshot log [diag] kirim ke Ben.")
+                }
+                return
+            }
             self.abortInstall(message)
         }
         installTimeout = work
@@ -889,6 +968,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func publishInstalling(_ value: Bool) {
+        installActiveFlag = value
         DispatchQueue.main.async { [weak self] in self?.isInstallingApp = value }
     }
 
@@ -909,6 +989,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         installTimeout?.cancel(); installTimeout = nil
         installStage = .idle
+        installActiveFlag = false
         installPackage = nil
         uploadParts = []
         uploadIndex = 0
