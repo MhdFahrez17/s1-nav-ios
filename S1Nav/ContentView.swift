@@ -11,6 +11,8 @@ struct ContentView: View {
                 .tabItem { Label("Pengaturan band", systemImage: "applewatch") }
             BLEView()
                 .tabItem { Label("BLE langsung", systemImage: "antenna.radiowaves.left.and.right") }
+            WatchAppsView()
+                .tabItem { Label("Aplikasi watch", systemImage: "square.grid.2x2") }
         }
         .tint(.blue)
     }
@@ -21,10 +23,35 @@ struct ContentView: View {
 struct NavigationTab: View {
     @EnvironmentObject var nav: NavigationManager
     @State private var mode: TransportMode = .jalanKaki
+    @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
+    @State private var followUser = true
 
     var body: some View {
         NavigationStack {
             List {
+                Section("Peta") {
+                    Map(position: $camera) {
+                        UserAnnotation()
+                        if let destination = nav.destinationCoordinate {
+                            Marker(nav.destinationName ?? "Tujuan", coordinate: destination)
+                        }
+                        if let polyline = nav.routePolyline {
+                            MapPolyline(polyline)
+                                .stroke(.blue, lineWidth: 5)
+                        }
+                    }
+                    .frame(height: 320)
+                    .listRowInsets(EdgeInsets())
+                    HStack {
+                        Button(followUser ? "Mengikuti lokasiku" : "Pusatkan ke lokasiku") {
+                            followUser = true
+                            recenter()
+                        }
+                        Spacer()
+                        Text(locationStatus)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Section("Tujuan") {
                     HStack {
                         TextField("Cari tempat / jalan…", text: $nav.searchText)
@@ -43,6 +70,11 @@ struct NavigationTab: View {
                                 Text(item.name ?? "Tanpa nama").foregroundStyle(.primary)
                                 if let addr = item.placemark.title {
                                     Text(addr).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if let distance = nav.distanceToUser(item) {
+                                    Text("\(formatDistance(distance)) dari lokasimu")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(distance > 100_000 ? .red : .secondary)
                                 }
                             }
                         }
@@ -103,6 +135,38 @@ struct NavigationTab: View {
                 }
             }
             .navigationTitle("S1 Nav")
+            .onAppear {
+                nav.startLocationUpdates()
+                if followUser { recenter() }
+            }
+            .onChange(of: nav.userLocation?.latitude) { _, _ in
+                if followUser { recenter() }
+            }
+            .onChange(of: nav.userLocation?.longitude) { _, _ in
+                if followUser { recenter() }
+            }
+        }
+    }
+
+    private var locationStatus: String {
+        if !nav.locationAuthorized { return "Izin lokasi belum aktif" }
+        if nav.userLocation == nil { return "Mencari lokasimu…" }
+        var text = "Lokasimu ketemu"
+        if let accuracy = nav.locationAccuracy {
+            text += " (±\(Int(accuracy.rounded())) m)"
+        }
+        if let heading = nav.userHeading {
+            text += ", arah \(Int(heading.rounded()))°"
+        }
+        return text
+    }
+
+    private func recenter() {
+        if let loc = nav.userLocation {
+            camera = .region(MKCoordinateRegion(
+                center: loc, latitudinalMeters: 1200, longitudinalMeters: 1200))
+        } else {
+            camera = .userLocation(fallback: .automatic)
         }
     }
 }
@@ -244,6 +308,102 @@ struct BLEView: View {
         case .authenticating: return "Status: auth handshake…"
         case .authenticated: return "Status: ✅ auth berhasil, channel dipegang S1 Nav."
         case .failed(let message): return "Status: gagal — \(message)"
+        }
+    }
+}
+
+
+// MARK: - Tab Aplikasi watch (install .rpk langsung via BLE)
+
+struct WatchAppsView: View {
+    @EnvironmentObject var ble: BLEManager
+    @State private var showRpkPicker = false
+    @State private var appToDelete: BLEManager.WatchApp?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Status") {
+                    Text(ble.isAuthenticated
+                         ? "Terhubung + auth ke Watch S1. Install jalan langsung dari iPhone ini."
+                         : "Belum terhubung. Connect + auth dulu di tab BLE langsung (tutup Mi Fitness, jangan unpair).")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if let status = ble.installStatus {
+                        Text(status).font(.footnote)
+                    }
+                    if let progress = ble.installProgress {
+                        ProgressView(value: progress)
+                    }
+                }
+                Section("Aplikasi bawaan S1 Nav") {
+                    Button("Install Kalkulator ke watch") {
+                        ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
+                    }
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    Button("Install S1 Nav Maps ke watch") {
+                        ble.installBundledApp(resource: "S1NavMaps.rpk.b64", displayName: "S1 Nav Maps")
+                    }
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    Button("Pilih file .rpk dari Files…") { showRpkPicker = true }
+                        .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    Text("Urutan aman: baca daftar aplikasi dulu, install Kalkulator (kecil), baru Maps. Layar iPhone tetap nyala + watch dekat selama upload.")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
+                Section("Terinstall di watch") {
+                    Button("Baca daftar aplikasi (read-only)") { ble.listWatchApps() }
+                        .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    if ble.watchApps.isEmpty {
+                        Text("Belum dibaca, atau watch melaporkan kosong.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    ForEach(ble.watchApps) { app in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.name)
+                                Text("\(app.id) · v\(app.versionCode)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if app.canRemove {
+                                Button("Hapus", role: .destructive) { appToDelete = app }
+                                    .disabled(ble.isInstallingApp)
+                            }
+                        }
+                    }
+                }
+                if !ble.logLines.isEmpty {
+                    Section("Log") {
+                        ForEach(Array(ble.logLines.suffix(40).enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.caption.monospaced())
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Aplikasi watch")
+            .confirmationDialog("Hapus aplikasi ini dari watch?",
+                                isPresented: Binding(
+                                    get: { appToDelete != nil },
+                                    set: { if !$0 { appToDelete = nil } }),
+                                titleVisibility: .visible) {
+                if let app = appToDelete {
+                    Button("Hapus \(app.name)", role: .destructive) {
+                        ble.deleteWatchApp(app)
+                        appToDelete = nil
+                    }
+                }
+                Button("Batal", role: .cancel) { appToDelete = nil }
+            }
+            .fileImporter(isPresented: $showRpkPicker,
+                          allowedContentTypes: [.data],
+                          allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url) {
+                        ble.installApp(data: data, fileName: url.lastPathComponent)
+                    }
+                }
+            }
         }
     }
 }

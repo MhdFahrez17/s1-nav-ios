@@ -23,6 +23,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     static let fe95 = CBUUID(string: "FE95")
     static let v1Read = CBUUID(string: "0051")
     static let v1Write = CBUUID(string: "0052")
+    static let v1Upload = CBUUID(string: "0055")
     private static let subscribeOrder = [v1Write, v1Read]
 
     enum Phase: Equatable {
@@ -41,6 +42,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    struct WatchApp: Identifiable {
+        let id: String // package
+        let name: String
+        let versionCode: Int
+        let canRemove: Bool
+        let sha: Data
+    }
+
     struct DiscoveredDevice: Identifiable {
         let id: UUID
         let name: String
@@ -56,6 +65,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var logLines: [String] = []
     @Published var isScanning = false
     @Published var hasAuthKey = !KeychainStore.loadAuthKeys().isEmpty
+    @Published var watchApps: [WatchApp] = []
+    @Published var installProgress: Double?
+    @Published var installStatus: String?
+    @Published var isInstallingApp = false
 
     private let authLock = NSLock()
     private var authenticatedFlag = false
@@ -104,6 +117,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     }()
 
     // Flood guard paket masuk.
+    private var uploadCharacteristic: CBCharacteristic?
+    private enum InstallStage { case idle, waitPrepare, waitUploadAck, uploading, waitResult }
+    private var installStage: InstallStage = .idle
+    private var installPackage: RPKPackage?
+    private var uploadParts: [Data] = []
+    private var uploadIndex = 0
+    private var installTimeout: DispatchWorkItem?
+
     private var packetWindowStart = Date.distantPast
     private var packetsInWindow = 0
     private var droppedInWindow = 0
@@ -160,6 +181,54 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.logThrottled("turn", "→ Notifikasi belokan terkirim via BLE: \(title)", interval: 2)
         }
         return true
+    }
+
+    // MARK: - Aplikasi watch (.rpk)
+
+    func listWatchApps() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                self?.publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru daftar aplikasi bisa dibaca.")
+                return
+            }
+            self.log("→ Minta daftar aplikasi watch (20/0, read-only)…")
+            self.sendCommand(RPKCommands.listApps())
+        }
+    }
+
+    func installBundledApp(resource: String, displayName: String) {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            guard let package = RPKPackage.bundled(resource: resource) else {
+                self.publishInstallStatus("Paket \(displayName) bawaan app rusak/tidak ketemu.")
+                return
+            }
+            self.beginInstall(package)
+        }
+    }
+
+    func installApp(data: Data, fileName: String) {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            guard let package = RPKPackage.parse(data: data) else {
+                self.publishInstallStatus("File \(fileName) bukan .rpk S1 yang valid (manifest/entry/key tidak lengkap).")
+                return
+            }
+            self.beginInstall(package)
+        }
+    }
+
+    func deleteWatchApp(_ app: WatchApp) {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else { return }
+            self.log("→ Hapus aplikasi \(app.name) (20/3)…")
+            self.publishInstallStatus("Menghapus \(app.name)…")
+            self.sendCommand(RPKCommands.deleteApp(package: app.id, sha: app.sha))
+            self.bleQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.sendCommand(RPKCommands.listApps())
+            }
+        }
     }
 
     /// Batal / lepas channel supaya Mi Fitness bisa sync lagi.
@@ -351,12 +420,24 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 KeychainStore.promoteAuthKey(candidateKeys[keyIndex])
             }
             log("✅ Auth BLE berhasil. S1 Nav memegang channel; Mi Fitness tidak bisa sync sampai channel dilepas.")
+            self.enableUploadChannel()
             let pending = pendingAfterAuth
             pendingAfterAuth = []
             for command in pending { sendCommand(command) }
             if !pending.isEmpty {
                 log("→ Notifikasi tes terkirim. Cek watch: harus muncul + getar.")
             }
+        case (20, 0):
+            handleAppList(command)
+        case (20, 1):
+            handleInstallPrepareReply(command)
+        case (20, 2):
+            handleInstallResult(command, raw: body)
+        case (20, 3):
+            log("← Balasan hapus aplikasi diterima.")
+            publishInstallStatus("Aplikasi terhapus (cek daftar).")
+        case (22, 0):
+            handleUploadAck(command)
         default:
             logThrottled("cmd", "← Command \(type)/\(subtype) (\(body.count) byte)")
         }
@@ -402,6 +483,16 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 logThrottled("activity", "← \(uuid.uuidString) \(body.count) byte (diabaikan)")
             }
         case .acknowledged(let accepted):
+            if uuid == Self.v1Upload, installStage == .uploading {
+                if accepted {
+                    uploadIndex += 1
+                    publishInstallProgress(Double(uploadIndex) / Double(max(uploadParts.count, 1)))
+                    sendNextUploadPart()
+                } else {
+                    abortInstall("Watch menolak potongan upload \(uploadIndex + 1)/\(uploadParts.count). Install dibatalkan, sesi BLE tetap jalan.")
+                }
+                return
+            }
             if accepted {
                 logThrottled("ack", "← \(uuid.uuidString) ack diterima")
             } else {
@@ -456,6 +547,201 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         return false
     }
 
+    // MARK: - Install .rpk (bleQueue)
+
+    private func enableUploadChannel() {
+        guard let peripheral, let upload = uploadCharacteristic else {
+            log("Karakteristik upload 0055 tidak ada; install aplikasi tidak tersedia di watch ini.")
+            return
+        }
+        if channels[Self.v1Upload] == nil {
+            var channel = XiaomiV1Channel(
+                maxWrite: peripheral.maximumWriteValueLength(for: .withoutResponse))
+            channel.keys = channels[Self.v1Write]?.keys
+            channel.authenticated()
+            channels[Self.v1Upload] = channel
+            characteristics[Self.v1Upload] = upload
+        }
+        if !upload.isNotifying {
+            peripheral.setNotifyValue(true, for: upload)
+        }
+    }
+
+    private func beginInstall(_ package: RPKPackage) {
+        guard phaseInternal == .authenticated else {
+            publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru install \(package.name).")
+            return
+        }
+        guard installStage == .idle else {
+            publishInstallStatus("Install lain sedang berjalan, tunggu selesai dulu.")
+            return
+        }
+        enableUploadChannel()
+        guard channels[Self.v1Upload] != nil else {
+            publishInstallStatus("Channel upload 0055 tidak tersedia, install tidak bisa jalan.")
+            return
+        }
+        installPackage = package
+        installStage = .waitPrepare
+        publishInstalling(true)
+        publishInstallProgress(0)
+        publishInstallStatus("Menyiapkan install \(package.name) v\(package.versionCode) (\(package.data.count) byte)…")
+        log("→ Install prepare 20/1: \(package.package) v\(package.versionCode), \(package.data.count) byte")
+        sendCommand(RPKCommands.prepareInstall(package))
+        armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare install (20/1).")
+    }
+
+    private func handleAppList(_ command: PBMessage) {
+        let infos = command.message(22)?.message(1)?.blobsList[1] ?? []
+        var apps: [WatchApp] = []
+        for raw in infos {
+            guard let info = PBMessage(raw),
+                  let package = info.blobs[1].flatMap({ String(data: $0, encoding: .utf8) })
+            else { continue }
+            apps.append(WatchApp(
+                id: package,
+                name: info.blobs[5].flatMap { String(data: $0, encoding: .utf8) } ?? package,
+                versionCode: Int(info.varints[3] ?? 0),
+                canRemove: (info.varints[4] ?? 0) != 0,
+                sha: info.blobs[2] ?? Data()))
+        }
+        log("← Daftar aplikasi watch: \(apps.count) aplikasi.")
+        DispatchQueue.main.async { [weak self] in self?.watchApps = apps }
+    }
+
+    private func handleInstallPrepareReply(_ command: PBMessage) {
+        guard installStage == .waitPrepare, let package = installPackage else {
+            logThrottled("rpkprep", "← Balasan prepare install di luar sesi install, diabaikan.")
+            return
+        }
+        let start = command.message(22)?.message(3)
+        let status = start?.varints[1] ?? UInt64.max
+        if let slice = start?.varints[2] {
+            log("← Prepare install: status \(status), expected_slice_length \(slice).")
+        } else {
+            log("← Prepare install: status \(status).")
+        }
+        guard status == 0 else {
+            abortInstall("Watch menolak prepare install (status \(status)). Mungkin versi sama/lebih rendah atau aplikasi sudah ada.")
+            return
+        }
+        installStage = .waitUploadAck
+        publishInstallStatus("Prepare OK, minta izin upload file…")
+        log("→ Data-upload prepare 22/0 type 64…")
+        sendCommand(RPKCommands.prepareUpload(package))
+        armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare upload (22/0).")
+    }
+
+    private func handleUploadAck(_ command: PBMessage) {
+        guard installStage == .waitUploadAck, let package = installPackage else {
+            logThrottled("uplack", "← Balasan upload di luar sesi install, diabaikan.")
+            return
+        }
+        let ack = command.message(24)?.message(2)
+        let errno = ack?.varints[2] ?? UInt64.max
+        let resume = ack?.varints[4] ?? 0
+        let chunkSize = ack?.varints[5].map { Int($0) }
+        log("← Upload ack: errno \(errno), resume \(resume), chunkSize \(chunkSize.map(String.init) ?? "tidak ada (pakai 2048)").")
+        guard errno == 0 else {
+            abortInstall("Watch menolak upload (errno \(errno): 1 sibuk, 2 sudah ada, 3 ruang penuh, 4 baterai rendah, 5 downgrade, 6 tidak didukung, 7 batas aplikasi).")
+            return
+        }
+        guard resume == 0 else {
+            abortInstall("Watch minta resume di offset \(resume); versi ini belum mendukung resume, install dibatalkan dengan aman. Coba lagi dari awal.")
+            return
+        }
+        let size = chunkSize ?? 2048
+        guard size > 16 else {
+            abortInstall("chunkSize dari watch tidak masuk akal (\(size)), install dibatalkan.")
+            return
+        }
+        let buffer = package.massBuffer()
+        let sliceSize = size - 4
+        let total = (buffer.count + sliceSize - 1) / sliceSize
+        guard total <= 65535 else {
+            abortInstall("File terlalu besar untuk protokol upload ini.")
+            return
+        }
+        uploadParts = (0..<total).map { index in
+            var part = Data([UInt8(total & 0xFF), UInt8((total >> 8) & 0xFF),
+                             UInt8((index + 1) & 0xFF), UInt8(((index + 1) >> 8) & 0xFF)])
+            let start = index * sliceSize
+            part.append(buffer[start..<min(start + sliceSize, buffer.count)])
+            return part
+        }
+        uploadIndex = 0
+        installStage = .uploading
+        publishInstallStatus("Mengupload \(package.name): \(total) potongan…")
+        log("→ Upload \(buffer.count) byte dalam \(total) potongan ke 0055…")
+        armInstallTimeout(seconds: 120, message: "Upload .rpk timeout.")
+        sendNextUploadPart()
+    }
+
+    private func sendNextUploadPart() {
+        guard installStage == .uploading else { return }
+        guard uploadIndex < uploadParts.count else {
+            installStage = .waitResult
+            publishInstallStatus("Upload selesai, watch sedang verifikasi + install…")
+            log("→ Semua potongan ter-ack. Menunggu hasil install 20/2…")
+            armInstallTimeout(seconds: 60, message: "Watch tidak mengirim hasil install (20/2) dalam 60 detik. Cek daftar aplikasi di watch.")
+            return
+        }
+        let part = uploadParts[uploadIndex]
+        step(Self.v1Upload) { $0.send(part) }
+    }
+
+    private func handleInstallResult(_ command: PBMessage, raw: Data) {
+        let result = command.message(22)?.message(4)
+        let code = result?.varints[1] ?? result?.varints.values.first
+        log("← Hasil install 20/2: code \(code.map(String.init) ?? "tidak terbaca") (raw \(raw.count) byte).")
+        installTimeout?.cancel()
+        let name = installPackage?.name ?? "Aplikasi"
+        installStage = .idle
+        installPackage = nil
+        uploadParts = []
+        publishInstalling(false)
+        publishInstallProgress(code == 0 ? 1 : nil)
+        if code == 0 {
+            publishInstallStatus("✅ \(name) terinstall di watch. Buka dari menu aplikasi watch.")
+            sendCommand(RPKCommands.listApps())
+        } else {
+            publishInstallStatus("Install \(name) gagal di watch (code \(code.map(String.init) ?? "?"): 1 error, 2 verifikasi gagal). Kirim log ini ke Ben.")
+        }
+    }
+
+    private func abortInstall(_ message: String) {
+        installTimeout?.cancel()
+        installStage = .idle
+        installPackage = nil
+        uploadParts = []
+        publishInstalling(false)
+        publishInstallProgress(nil)
+        publishInstallStatus(message)
+        log("Install dibatalkan: \(message)")
+    }
+
+    private func armInstallTimeout(seconds: Double, message: String) {
+        installTimeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.installStage != .idle else { return }
+            self.abortInstall(message)
+        }
+        installTimeout = work
+        bleQueue.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func publishInstallStatus(_ status: String?) {
+        DispatchQueue.main.async { [weak self] in self?.installStatus = status }
+    }
+
+    private func publishInstallProgress(_ progress: Double?) {
+        DispatchQueue.main.async { [weak self] in self?.installProgress = progress }
+    }
+
+    private func publishInstalling(_ value: Bool) {
+        DispatchQueue.main.async { [weak self] in self?.isInstallingApp = value }
+    }
+
     // MARK: - Teardown / fail (bleQueue)
 
     private func teardownOnQueue() {
@@ -471,6 +757,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             }
             central?.cancelPeripheralConnection(peripheral)
         }
+        installTimeout?.cancel(); installTimeout = nil
+        installStage = .idle
+        installPackage = nil
+        uploadParts = []
+        uploadIndex = 0
+        uploadCharacteristic = nil
+        publishInstallProgress(nil)
+        publishInstalling(false)
         peripheral = nil
         characteristics = [:]
         channels = [:]
@@ -625,7 +919,7 @@ extension BLEManager: CBPeripheralDelegate {
             failOnQueue("Service FE95 tidak ada di perangkat ini.")
             return
         }
-        peripheral.discoverCharacteristics([Self.v1Read, Self.v1Write], for: service)
+        peripheral.discoverCharacteristics([Self.v1Read, Self.v1Write, Self.v1Upload], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -637,7 +931,7 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
         let found = service.characteristics ?? []
-        log("FE95: \(found.map { $0.uuid.uuidString }.joined(separator: ", ")) (hanya 0051/0052 yang di-subscribe)")
+        log("FE95: \(found.map { $0.uuid.uuidString }.joined(separator: ", ")) (0051/0052 sekarang, 0055 setelah auth untuk install .rpk)")
         let required = [Self.v1Read, Self.v1Write]
         guard required.allSatisfy({ uuid in found.contains { $0.uuid == uuid } }) else {
             failOnQueue("Channel V1 (0051/0052) tidak lengkap. Watch ini mungkin channel lain; kirim log ini ke Ben.")
@@ -647,6 +941,7 @@ extension BLEManager: CBPeripheralDelegate {
         log("Channel BLE V1, write maks \(maxWrite) byte. Nyalakan notify 0052+0051…")
         characteristics = [:]
         channels = [:]
+        uploadCharacteristic = found.first { $0.uuid == Self.v1Upload }
         for uuid in Self.subscribeOrder {
             guard let characteristic = found.first(where: { $0.uuid == uuid }) else { continue }
             characteristics[uuid] = characteristic

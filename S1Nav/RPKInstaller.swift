@@ -1,0 +1,195 @@
+import Compression
+import CryptoKit
+import Foundation
+
+/// Install aplikasi .rpk ke Xiaomi Watch S1 lewat BLE langsung.
+/// Protokol fakta dari docs/IOS-RPK-INSTALL-PROTOCOL.md (clean-room):
+/// Command{20,1} prepare -> Command{22,0} data-upload type 64 ->
+/// Mass buffer di karakteristik 0055 -> Command{20,2} hasil.
+/// Type 32 (firmware) sengaja tidak pernah dikirim dari app ini.
+struct RPKPackage {
+    let name: String
+    let package: String
+    let versionCode: Int
+    let data: Data
+
+    var md5: Data { Data(Insecure.MD5.hash(data: data)) }
+
+    /// Paket bawaan app, disimpan sebagai base64 .txt resource supaya
+    /// ikut ter-push sebagai teks UTF-8.
+    static func bundled(resource: String) -> RPKPackage? {
+        guard let url = Bundle.main.url(forResource: resource, withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8),
+              let data = Data(base64Encoded: text.filter { !$0.isWhitespace })
+        else { return nil }
+        return parse(data: data)
+    }
+
+    static func parse(data: Data) -> RPKPackage? {
+        guard data.count > 100, data.count < 5_000_000,
+              let manifest = ZipReader.file(named: "manifest.json", in: data),
+              let json = try? JSONSerialization.jsonObject(with: manifest) as? [String: Any],
+              let package = json["package"] as? String, !package.isEmpty
+        else { return nil }
+        let name = (json["name"] as? String) ?? package
+        let versionCode = (json["versionCode"] as? NSNumber)?.intValue ?? 1
+        // Paket S1 harus membawa wrapper liteWearable; tanpa itu watch
+        // akan menolak / mengabaikannya.
+        guard ZipReader.file(named: "entry-release-unsigned.bin", in: data) != nil,
+              ZipReader.file(named: "key.txt", in: data) != nil
+        else { return nil }
+        return RPKPackage(name: name, package: package,
+                          versionCode: versionCode, data: data)
+    }
+
+    /// Mass buffer: 00 | type64 | md5(16) | size u32LE | file | crc32 u32LE
+    /// (CRC32 zlib atas semua byte sebelumnya).
+    func massBuffer() -> Data {
+        var buffer = Data([0, 64])
+        buffer.append(md5)
+        buffer.append(Self.u32LE(UInt32(data.count)))
+        buffer.append(data)
+        buffer.append(Self.u32LE(CRC32.checksum(buffer)))
+        return buffer
+    }
+
+    static func u32LE(_ value: UInt32) -> Data {
+        Data([UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF),
+              UInt8((value >> 16) & 0xFF), UInt8(value >> 24)])
+    }
+}
+
+enum CRC32 {
+    private static let table: [UInt32] = (0..<256).map { i in
+        var c = UInt32(i)
+        for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1 }
+        return c
+    }
+
+    static func checksum(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc = table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+}
+
+/// Pembaca zip minimal: cari satu file berdasarkan nama (stored/deflate).
+enum ZipReader {
+    static func file(named target: String, in zip: Data) -> Data? {
+        let b = [UInt8](zip)
+        func u16(_ offset: Int) -> Int? {
+            guard offset + 1 < b.count else { return nil }
+            return Int(b[offset]) | Int(b[offset + 1]) << 8
+        }
+        func u32(_ offset: Int) -> Int? {
+            guard offset + 3 < b.count else { return nil }
+            return Int(b[offset]) | Int(b[offset + 1]) << 8
+                | Int(b[offset + 2]) << 16 | Int(b[offset + 3]) << 24
+        }
+        // End of central directory: cari signature dari belakang.
+        var eocd: Int?
+        if b.count >= 22 {
+            for i in stride(from: b.count - 22, through: max(0, b.count - 22 - 65536), by: -1) {
+                if u32(i) == 0x06054B50 { eocd = i; break }
+            }
+        }
+        guard let eocd, let count = u16(eocd + 10), var offset = u32(eocd + 16)
+        else { return nil }
+        for _ in 0..<count {
+            guard u32(offset) == 0x02014B50,
+                  let method = u16(offset + 10),
+                  let compressedSize = u32(offset + 20),
+                  let uncompressedSize = u32(offset + 24),
+                  let nameLength = u16(offset + 28),
+                  let extraLength = u16(offset + 30),
+                  let commentLength = u16(offset + 32),
+                  let localOffset = u32(offset + 42),
+                  offset + 46 + nameLength <= b.count
+            else { return nil }
+            let name = String(bytes: b[(offset + 46)..<(offset + 46 + nameLength)],
+                              encoding: .utf8) ?? ""
+            if name == target {
+                guard u32(localOffset) == 0x04034B50,
+                      let localNameLength = u16(localOffset + 26),
+                      let localExtraLength = u16(localOffset + 28)
+                else { return nil }
+                let start = localOffset + 30 + localNameLength + localExtraLength
+                guard start + compressedSize <= b.count else { return nil }
+                let compressed = Data(b[start..<(start + compressedSize)])
+                switch method {
+                case 0:
+                    return compressed
+                case 8:
+                    return inflate(compressed, expectedSize: uncompressedSize)
+                default:
+                    return nil
+                }
+            }
+            offset += 46 + nameLength + extraLength + commentLength
+        }
+        return nil
+    }
+
+    private static func inflate(_ data: Data, expectedSize: Int) -> Data? {
+        guard expectedSize > 0, expectedSize < 10_000_000 else { return nil }
+        var output = Data(count: expectedSize)
+        let written = output.withUnsafeMutableBytes { dst in
+            data.withUnsafeBytes { src in
+                compression_decode_buffer(
+                    dst.baseAddress!.assumingMemoryBound(to: UInt8.self), expectedSize,
+                    src.baseAddress!.assumingMemoryBound(to: UInt8.self), data.count,
+                    nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written == expectedSize else { return nil }
+        return output
+    }
+}
+
+/// Builder Command protobuf untuk RPK (type 20) + data upload (type 22).
+enum RPKCommands {
+    static func listApps() -> Data { command(type: 20, subtype: 0) }
+
+    static func prepareInstall(_ package: RPKPackage) -> Data {
+        var info = PBWriter()
+        info.string(1, package.package)
+        info.varint(2, UInt64(package.versionCode))
+        info.varint(3, UInt64(package.data.count))
+        var rpk = PBWriter()
+        rpk.message(2, info)
+        return command(type: 20, subtype: 1, payloadField: 22, payload: rpk)
+    }
+
+    static func prepareUpload(_ package: RPKPackage) -> Data {
+        var request = PBWriter()
+        request.varint(1, 64) // file type: quick app / RPK, bukan firmware
+        request.bytes(2, package.md5)
+        request.varint(3, UInt64(package.data.count))
+        var upload = PBWriter()
+        upload.message(1, request)
+        return command(type: 22, subtype: 0, payloadField: 24, payload: upload)
+    }
+
+    static func deleteApp(package: String, sha: Data) -> Data {
+        var del = PBWriter()
+        del.string(1, package)
+        del.bytes(2, sha)
+        var rpk = PBWriter()
+        rpk.message(5, del)
+        return command(type: 20, subtype: 3, payloadField: 22, payload: rpk)
+    }
+
+    private static func command(type: UInt64, subtype: UInt64,
+                                payloadField: Int? = nil,
+                                payload: PBWriter? = nil) -> Data {
+        var command = PBWriter()
+        command.varint(1, type)
+        command.varint(2, subtype)
+        if let payloadField, let payload {
+            command.message(payloadField, payload)
+        }
+        return command.data
+    }
+}

@@ -49,6 +49,7 @@ struct PBWriter {
 struct PBMessage {
     private(set) var varints: [Int: UInt64] = [:]
     private(set) var blobs: [Int: Data] = [:]
+    private(set) var blobsList: [Int: [Data]] = [:]
 
     init?(_ data: Data) {
         let b = [UInt8](data)
@@ -77,7 +78,9 @@ struct PBMessage {
                 i += 8
             case 2:
                 guard let n = readVarint(), n <= UInt64(b.count - i) else { return nil }
-                blobs[field] = Data(b[i..<(i + Int(n))])
+                let blob = Data(b[i..<(i + Int(n))])
+                if blobs[field] == nil { blobs[field] = blob }
+                blobsList[field, default: []].append(blob)
                 i += Int(n)
             case 5:
                 guard b.count - i >= 4 else { return nil }
