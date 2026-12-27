@@ -83,3 +83,4 @@ mini-app Gnavi tidak bisa dipasang di S1 MIUI ini. Jalur kita custom.
   beberapa detik sekali, bukan peta mulus seperti Gnavi di Vela.
 
 <!-- 0.2.27 retrigger: macOS queue -->
+<!-- retrigger2 -->
