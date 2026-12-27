@@ -132,6 +132,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var prepareAttempts = 0
     private var uploadVariant = 0
     private var expectedSliceLength: Int?
+    // Jendela dengar pasca-upload: hasil install bisa datang telat /
+    // dengan id tak terduga; semua command dalam jendela ini di-log diag.
+    private var postUploadListenUntil = Date.distantPast
+    private var pendingResultPackage: String?
     private var lastTurnKey = ""
     private var lastTurnAt = Date.distantPast
     // True selama install berjalan: notifikasi belokan ditahan supaya
@@ -459,8 +463,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         let type = command.varints[1] ?? 0
         let subtype = command.varints[2] ?? 0
-        if installStage != .idle {
-            log("← [diag] Command masuk saat install: \(type)/\(subtype) (\(body.count) byte, status100=\(command.varints[100].map { signed($0) } ?? "-"))")
+        if installStage != .idle || Date() < postUploadListenUntil {
+            log("← [diag] Command masuk \(installStage == .idle ? "pasca-upload" : "saat install"): \(type)/\(subtype) (\(body.count) byte, status100=\(command.varints[100].map { signed($0) } ?? "-"), cmd{\(fieldSummary(command))})")
         }
         switch (type, subtype) {
         case (1, 26):
@@ -651,9 +655,13 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             var channel = XiaomiV1Channel(
                 maxWrite: peripheral.maximumWriteValueLength(for: .withoutResponse))
             channel.keys = channels[Self.v1Write]?.keys
+            // Mass 0055 stock: counter tetap 0, tanpa prefix counter.
+            channel.fixedCounterZero = true
             channel.authenticated()
             channels[Self.v1Upload] = channel
             characteristics[Self.v1Upload] = upload
+        } else {
+            channels[Self.v1Upload]?.fixedCounterZero = true
         }
         if !upload.isNotifying {
             peripheral.setNotifyValue(true, for: upload)
@@ -743,6 +751,15 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 sha: info.blobs[2] ?? Data()))
         }
         log("← Daftar aplikasi watch: \(apps.count) aplikasi pihak ketiga\(apps.isEmpty ? " (normal — Maps belum terinstall)" : ": " + apps.map { "\($0.name) v\($0.versionCode)" }.joined(separator: ", ")).")
+        if let pending = pendingResultPackage {
+            let found = apps.contains { $0.id == pending }
+            log("[diag] Cek install senyap \(pending): \(found ? "ADA di daftar — install berhasil tanpa 20/2" : "tidak ada di daftar — install gagal senyap di watch").")
+            if found {
+                publishInstallStatus("✅ Aplikasi terinstall di watch (terdeteksi dari daftar, hasil 20/2 tidak dikirim watch). Buka dari menu aplikasi watch.")
+                publishInstallProgress(1)
+            }
+            pendingResultPackage = nil
+        }
         publishInstallStatus(apps.isEmpty
             ? "0 aplikasi pihak ketiga terinstall di watch. Normal — Maps belum terinstall, lanjut Install Maps."
             : "Daftar aplikasi terbaca: \(apps.count) aplikasi pihak ketiga.")
@@ -905,9 +922,11 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 armInstallTimeout(seconds: 60, message: "Watch tidak mengirim hasil watchface (4/5) dalam 60 detik. Cek watchface di watch.")
             } else {
                 installStage = .waitResult
+                pendingResultPackage = installPackage?.package
+                postUploadListenUntil = Date().addingTimeInterval(180)
                 publishInstallStatus("Upload selesai, watch sedang verifikasi + install…")
-                log("→ Semua potongan ter-ack. Menunggu hasil install 20/2…")
-                armInstallTimeout(seconds: 60, message: "Watch tidak mengirim hasil install (20/2) dalam 60 detik. Cek daftar aplikasi di watch.")
+                log("→ Semua potongan ter-ack. Menunggu hasil install 20/2 (diag semua command masuk 180 detik)…")
+                armInstallTimeout(seconds: 90, message: "__result_timeout__")
             }
             return
         }
@@ -991,6 +1010,22 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.log("[diag] 20/0 sebelum prepare tidak dijawab 6 detik; lanjut prepare 20/1 tetap.")
                 self.listAppsReplied = true
                 self.sendPrepareWhenChannelFree(attempt: 1)
+                return
+            }
+            if message == "__result_timeout__" {
+                // Hasil 20/2 tidak datang: mungkin install senyap
+                // berhasil/gagal. Cek daftar aplikasi otomatis dan
+                // tetap dengarkan command telat (diag) 120 detik lagi.
+                let pkg = self.pendingResultPackage ?? "?"
+                self.log("[diag] Hasil 20/2 tidak datang 60 detik. Cek daftar aplikasi 20/0 otomatis untuk \(pkg)…")
+                self.installStage = .idle
+                self.installPackage = nil
+                self.uploadParts = []
+                self.publishInstalling(false)
+                self.publishInstallProgress(nil)
+                self.publishInstallStatus("Watch tidak mengirim hasil install (20/2) dalam 60 detik. Mengecek daftar aplikasi otomatis…")
+                self.postUploadListenUntil = Date().addingTimeInterval(120)
+                self.sendCommand(RPKCommands.listApps())
                 return
             }
             if message == "__prepare_timeout__" {

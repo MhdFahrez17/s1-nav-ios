@@ -337,6 +337,14 @@ struct XiaomiV1Channel {
     var keys: XiaomiAuth.SessionKeys?
     private(set) var encrypts = false
     private var counter: UInt16 = 1
+    /// Channel upload 0055 (Mass, type 104 di stock): counter TIDAK
+    /// dinaikkan, TIDAK ada prefix counter 2 byte, nonce counter selalu
+    /// 0 untuk tiap segmen (analisis APK stock 27 Des: shouldCheckCounter
+    /// hanya untuk type 101). Channel command 0052 tetap counter naik +
+    /// prefix. Di 0.2.21 segmen 0055 terkirim dengan counter naik +
+    /// prefix: framing V1 di-ack watch, tapi dekripsi gagal diam-diam
+    /// sehingga tidak ada hasil install 20/2.
+    var fixedCounterZero = false
 
     private enum InFlight {
         case single
@@ -448,15 +456,24 @@ struct XiaomiV1Channel {
         var body = message
         var ctr: UInt16?
         if encrypts, let keys {
-            ctr = counter
-            let nonce = Self.ccmNonce(keys.encryptionNonce, counter: UInt32(counter))
-            if let encrypted = XiaomiCrypto.ccmEncrypt(key: keys.encryptionKey,
-                                                       nonce: nonce, plaintext: message) {
-                body = encrypted
+            if fixedCounterZero {
+                // Mass 0055: nonce counter 0, tanpa prefix counter.
+                let nonce = Self.ccmNonce(keys.encryptionNonce, counter: 0)
+                if let encrypted = XiaomiCrypto.ccmEncrypt(key: keys.encryptionKey,
+                                                           nonce: nonce, plaintext: message) {
+                    body = encrypted
+                }
+            } else {
+                ctr = counter
+                let nonce = Self.ccmNonce(keys.encryptionNonce, counter: UInt32(counter))
+                if let encrypted = XiaomiCrypto.ccmEncrypt(key: keys.encryptionKey,
+                                                           nonce: nonce, plaintext: message) {
+                    body = encrypted
+                }
+                counter &+= 1
             }
-            counter &+= 1
         }
-        if body.count + 6 <= writeSize {
+        if !fixedCounterZero, body.count + 6 <= writeSize {
             var write = Data([0, 0, 2, ctr == nil ? 2 : 1])
             if let ctr { write.append(Self.u16(Int(ctr))) }
             write.append(body)
@@ -467,7 +484,7 @@ struct XiaomiV1Channel {
             let sliceSize = writeSize - 2
             let count = (whole.count + sliceSize - 1) / sliceSize
             inFlight = .chunked(body: whole, sliceSize: sliceSize)
-            out.writes.append(Data([0, 0, 0, ctr == nil ? 0 : 1]) + Self.u16(count))
+            out.writes.append(Data([0, 0, 0, (ctr == nil && !fixedCounterZero) ? 0 : 1]) + Self.u16(count))
         }
         return out
     }
