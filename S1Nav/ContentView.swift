@@ -396,14 +396,15 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Aplikasi bawaan S1 Nav") {
-                    Button("Install Maps ke Watch S1", systemImage: "map.fill") {
+                Section("Eksperimen install app (parkir)") {
+                    Text("Install app ke watch lagi diparkir — fokus 0.2.32: notifikasi navigasi + musik. Tombol di bawah cuma eksperimen lama, tidak usah dipakai.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("Install Maps ke Watch S1 (parkir)", systemImage: "map.fill") {
                         ble.installBundledApp(resource: "S1NavMaps.rpk.b64", displayName: "S1 Nav Maps")
                     }
-                    .buttonStyle(.borderedProminent)
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Button("Install Kalkulator ke watch (tes kecil, opsional)", systemImage: "plusminus") {
-                        ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator", skipUploadPrepare: true)
+                        ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
                     }
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     HStack {
@@ -413,7 +414,7 @@ struct WatchAppsView: View {
                     }
                     Button("Pilih file .rpk dari Files…") { showRpkPicker = true }
                         .disabled(!ble.isAuthenticated || ble.isInstallingApp)
-                    Text("Urutan: baca daftar aplikasi dulu (read-only), lalu Install Maps ke Watch S1. Kalkulator cuma tes kecil opsional. Layar iPhone tetap nyala + watch dekat selama upload.")
+                    Text("Parkir: jangan install Maps/Kalkulator dulu. Fokus tes notifikasi << KIRI dan upload musik (watch di charger).")
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 Section("Musik ke watch") {

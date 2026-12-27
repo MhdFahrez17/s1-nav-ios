@@ -14,19 +14,18 @@ import CryptoKit
 /// Mi Fitness/activity bisa membanjiri main thread sampai layar tidak
 /// bisa disentuh.
 ///
-/// 0051 (command read) + 0052 (command write) + 0053 (activity, 0.2.32:
-/// di-subscribe seperti stock, isinya diabaikan) yang di-subscribe sejak
-/// connect. 0055 (upload) tetap hanya setelah auth (anti-freeze: jangan
-/// enable 0055 pre-auth).
+/// Hanya 0051 (command read: balasan watch) + 0052 (command write: perintah
+/// HP + ack) yang di-subscribe — itu yang dibutuhkan auth + notifikasi
+/// menurut docs/BLE-V1.md Freeband. 0053 (activity) dan 0055 (upload)
+/// sengaja TIDAK di-subscribe supaya banjir data aktivitas tidak masuk.
 ///
 /// Protokol: lihat XiaomiProtocol.swift (fakta dari Freeband MIT).
 final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     static let fe95 = CBUUID(string: "FE95")
     static let v1Read = CBUUID(string: "0051")
     static let v1Write = CBUUID(string: "0052")
-    static let v1Activity = CBUUID(string: "0053")
     static let v1Upload = CBUUID(string: "0055")
-    private static let subscribeOrder = [v1Write, v1Read, v1Activity]
+    private static let subscribeOrder = [v1Write, v1Read]
 
     enum Phase: Equatable {
         case idle
@@ -158,10 +157,6 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var musicDiagAck = "22/0 —"
     private var musicDiagResult = "18/12 —"
     private var musicDiagParts = "seg=- parts 0/0"
-    /// Diskriminator 0.2.32: Calculator skip 22/0 (20/1 -> upload
-    /// langsung); Maps tetap jalur 22/0 + fallback. Kalau Maps code1
-    /// tapi Calc jalan => 22/0 yang meracuni sesi.
-    private var installSkipUploadPrepare = false
     private var musicUploadToken = 0
     private var lastTurnKey = ""
     private var lastTurnAt = Date.distantPast
@@ -317,15 +312,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    func installBundledApp(resource: String, displayName: String,
-                           skipUploadPrepare: Bool = false) {
+    func installBundledApp(resource: String, displayName: String) {
         bleQueue.async { [weak self] in
             guard let self else { return }
             guard let package = RPKPackage.bundled(resource: resource) else {
                 self.publishInstallStatus("Paket \(displayName) bawaan app rusak/tidak ketemu.")
                 return
             }
-            self.beginInstall(package, skipUploadPrepare: skipUploadPrepare)
+            self.beginInstall(package)
         }
     }
 
@@ -692,7 +686,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 log("[diag] Sesi segar, lanjut install \(resume.name) otomatis.")
                 publishInstallStatus("Sesi diperbarui, lanjut install \(resume.name)…")
                 bleQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.beginInstall(resume, allowRefresh: false, skipUploadPrepare: self?.installSkipUploadPrepare)
+                    self?.beginInstall(resume, allowRefresh: false)
                 }
             }
         case (20, 0):
@@ -757,9 +751,6 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         case .message(let body):
             if uuid == Self.v1Read || uuid == Self.v1Write {
                 handleCommand(body)
-            } else if uuid == Self.v1Activity {
-                // 0053 activity: di-subscribe seperti stock, isi diabaikan.
-                logThrottled("activity53", "← 0053 \(body.count) byte (diabaikan)", interval: 30)
             } else {
                 logThrottled("activity", "← \(uuid.uuidString) \(body.count) byte (diabaikan)")
             }
@@ -857,9 +848,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func beginInstall(_ package: RPKPackage, allowRefresh: Bool = true,
-                              skipUploadPrepare: Bool? = nil) {
-        if let skipUploadPrepare { installSkipUploadPrepare = skipUploadPrepare }
+    private func beginInstall(_ package: RPKPackage, allowRefresh: Bool = true) {
         guard phaseInternal == .authenticated else {
             publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru install \(package.name).")
             return
@@ -1024,15 +1013,6 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         expectedSliceLength = start.varints[2].map { Int($0) }
-        if installSkipUploadPrepare {
-            // Diskriminator Calculator: TANPA 22/0 sama sekali.
-            let segment = expectedSliceLength ?? 4000
-            log("[diag] SKIP 22/0 (diskriminator Calculator): 20/1 langsung upload 0055, segmentLength=\(segment).")
-            publishInstallStatus("Prepare OK, upload langsung tanpa 22/0 (diskriminator)…")
-            enableUploadChannel()
-            startUpload(fileData: package.data, chunkSize: segment)
-            return
-        }
         sendUploadPrepareVariant(package)
     }
 
@@ -1086,7 +1066,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 // (4000, lihat handleMusicPrepareReply).
                 let fallbackChunk = expectedSliceLength ?? (installFileType == 52 ? 4096 : 4000)
                 log("[diag] 22/0 status100=1 (NOT_SUPPORT) — fallback stock: langsung upload chunk 0055, segmentLength=\(fallbackChunk).")
-                startUpload(fileData: fileData, chunkSize: fallbackChunk)
+                startUpload(fileData: fileData, chunkSize: fallbackChunk,
+                            exactSegment: installFileType == 52)
                 return
             }
             if installFileType == 64, uploadVariant < 4, let package = installPackage {
@@ -1117,22 +1098,23 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             abortInstall("Watch minta resume di offset \(resume); versi ini belum mendukung resume, install dibatalkan dengan aman. Coba lagi dari awal.")
             return
         }
-        startUpload(fileData: fileData, chunkSize: chunkSize ?? expectedSliceLength ?? (installFileType == 52 ? 4096 : 2048))
+        startUpload(fileData: fileData, chunkSize: chunkSize ?? expectedSliceLength ?? (installFileType == 52 ? 4096 : 2048),
+                    exactSegment: installFileType == 52)
     }
 
-    private func startUpload(fileData: Data, chunkSize size: Int) {
+    /// `exactSegment` hanya untuk MUSIK (0.2.32): payload slice =
+    /// segmentLength persis. Jalur .rpk/watchface TIDAK berubah
+    /// (slice = size-4 seperti sebelumnya; install app diparkir).
+    private func startUpload(fileData: Data, chunkSize size: Int,
+                             exactSegment: Bool = false) {
         guard size > 16 else {
             abortInstall("chunkSize dari watch tidak masuk akal (\(size)), install dibatalkan.")
             return
         }
         let buffer = RPKPackage.massBuffer(fileType: installFileType, data: fileData)
-        // 0.2.32 TRANSPORT: segmentLength watch (mis. 4000) adalah
-        // panjang PAYLOAD per potongan, BUKAN termasuk header 4B.
-        // Dulu slice=size-4 (3996) -> reassembly watch bergeser/
-        // berlubang -> code 1 semua paket. Sekarang slice = segment
-        // persis; part = header 4B (total/index u16LE 1-based) +
-        // payload segment byte. Satu potongan in-flight, tunggu ack.
-        let sliceSize = size
+        // Musik: slice = segment persis (part = 4B header total/
+        // index u16LE 1-based + payload segment). RPK: size-4 lama.
+        let sliceSize = exactSegment ? size : size - 4
         let total = (buffer.count + sliceSize - 1) / sliceSize
         guard total <= 65535 else {
             abortInstall("File terlalu besar untuk protokol upload ini.")
@@ -1148,7 +1130,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         uploadIndex = 0
         installStage = .uploading
         publishInstallStatus("Mengupload \(installPackage?.name ?? installFileName ?? "file"): \(total) potongan…")
-        log("→ [stage 3/4] Upload Mass buffer \(buffer.count) byte (header 22B + file + crc32) dalam \(total) potongan payload slice \(sliceSize)B (=segment, part=4B header+\(sliceSize)B) ke 0055…")
+        log("→ [stage 3/4] Upload Mass buffer \(buffer.count) byte (header 22B + file + crc32) dalam \(total) potongan payload slice \(sliceSize)B\(exactSegment ? " (=segment musik, part=4B header+payload)" : "") ke 0055…")
         if installFileType == 52 {
             musicDiagParts = "seg=\(sliceSize) parts 0/\(total)"
             publishMusicDiag()
@@ -1599,7 +1581,7 @@ extension BLEManager: CBPeripheralDelegate {
             failOnQueue("Service FE95 tidak ada di perangkat ini.")
             return
         }
-        peripheral.discoverCharacteristics([Self.v1Read, Self.v1Write, Self.v1Activity, Self.v1Upload], for: service)
+        peripheral.discoverCharacteristics([Self.v1Read, Self.v1Write, Self.v1Upload], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -1611,14 +1593,14 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
         let found = service.characteristics ?? []
-        log("FE95: \(found.map { $0.uuid.uuidString }.joined(separator: ", ")) (0051/0052/0053 sekarang, 0055 setelah auth untuk install .rpk)")
+        log("FE95: \(found.map { $0.uuid.uuidString }.joined(separator: ", ")) (0051/0052 sekarang, 0055 setelah auth untuk install .rpk)")
         let required = [Self.v1Read, Self.v1Write]
         guard required.allSatisfy({ uuid in found.contains { $0.uuid == uuid } }) else {
             failOnQueue("Channel V1 (0051/0052) tidak lengkap. Watch ini mungkin channel lain; kirim log ini ke Ben.")
             return
         }
         let maxWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
-        log("Channel BLE V1, write maks \(maxWrite) byte. Nyalakan notify 0052+0051+0053…")
+        log("Channel BLE V1, write maks \(maxWrite) byte. Nyalakan notify 0052+0051…")
         characteristics = [:]
         channels = [:]
         uploadCharacteristic = found.first { $0.uuid == Self.v1Upload }
@@ -1636,10 +1618,6 @@ extension BLEManager: CBPeripheralDelegate {
         guard peripheral == self.peripheral,
               characteristics[characteristic.uuid] != nil else { return }
         if let error {
-            if characteristic.uuid == Self.v1Activity {
-                log("Notify 0053 gagal (tidak fatal, isi 0053 memang diabaikan): \(error.localizedDescription)")
-                return
-            }
             failOnQueue("Notify \(characteristic.uuid.uuidString) gagal: \(error.localizedDescription). Tutup Mi Fitness lalu coba lagi.")
             return
         }
