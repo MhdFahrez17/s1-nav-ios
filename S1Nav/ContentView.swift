@@ -323,6 +323,9 @@ struct WatchAppsView: View {
     @State private var catalogFaces: [CatalogFace] = []
     @State private var catalogStatus: String?
     @State private var catalogLoading = false
+    @State private var catalogApps: [CatalogFace] = []
+    @State private var appCatalogStatus: String?
+    @State private var appCatalogLoading = false
 
     struct CatalogFace: Identifiable {
         let id: String
@@ -359,6 +362,36 @@ struct WatchAppsView: View {
                         .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Text("Urutan aman: baca daftar aplikasi dulu, install Kalkulator (kecil), baru Maps. Layar iPhone tetap nyala + watch dekat selama upload.")
                         .font(.footnote).foregroundStyle(.orange)
+                }
+                Section("Katalog aplikasi komunitas") {
+                    Text("Percobaan katalog conversmod: hanya model + negara + jumlah yang dikirim, tanpa MAC/DID/akun. Kalau server tidak menjawab, katalog bawaan di atas tetap jalan.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button(appCatalogLoading ? "Memuat katalog aplikasi…" : "Muat katalog aplikasi") {
+                        Task { await loadAppCatalog() }
+                    }
+                    .disabled(appCatalogLoading)
+                    if let appCatalogStatus {
+                        Text(appCatalogStatus).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    ForEach(catalogApps) { app in
+                        HStack(spacing: 12) {
+                            if let preview = app.previewURL {
+                                AsyncImage(url: preview) { image in
+                                    image.resizable().scaledToFill()
+                                } placeholder: {
+                                    Color.gray.opacity(0.2)
+                                }
+                                .frame(width: 44, height: 44)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                            Text(app.name)
+                            Spacer()
+                            Button("Install") {
+                                Task { await downloadAndInstallApp(app) }
+                            }
+                            .disabled(app.downloadURL == nil || !ble.isAuthenticated || ble.isInstallingApp)
+                        }
+                    }
                 }
                 Section("Terinstall di watch") {
                     Button("Baca daftar aplikasi (read-only)") { ble.listWatchApps() }
@@ -504,6 +537,55 @@ struct WatchAppsView: View {
             ble.installWatchface(data: data, fileName: face.name)
         } catch {
             catalogStatus = "Download gagal: \(error.localizedDescription)"
+        }
+    }
+
+    private func loadAppCatalog() async {
+        appCatalogLoading = true
+        defer { appCatalogLoading = false }
+        // Model string Mi Fitness untuk Watch S1 belum terkonfirmasi;
+        // coba kandidat codename lalu nomor model global.
+        for model in ["midr.watch.k62", "M2112W1"] {
+            let param: [String: Any] = ["count": 20, "country": "ID",
+                                        "model": model, "next_key": ""]
+            guard let json = try? JSONSerialization.data(withJSONObject: param),
+                  let jsonText = String(data: json, encoding: .utf8),
+                  let url = URL(string: "https://www.conversmod.ru/micolor/api/get_watch_app_list")
+            else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.httpMethod = "POST"
+            request.setValue("application/x-www-form-urlencoded",
+                             forHTTPHeaderField: "Content-Type")
+            let encoded = jsonText.addingPercentEncoding(
+                withAllowedCharacters: .alphanumerics) ?? jsonText
+            request.httpBody = Data("data=\(encoded)".utf8)
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let parsed = try? JSONSerialization.jsonObject(with: data)
+            else { continue }
+            let apps = Self.parseCatalog(parsed)
+            if !apps.isEmpty {
+                catalogApps = apps
+                appCatalogStatus = "\(apps.count) aplikasi dari katalog komunitas."
+                return
+            }
+        }
+        appCatalogStatus = "Katalog aplikasi komunitas tidak menjawab / butuh sesi akun. Pakai katalog bawaan S1 Nav di atas."
+    }
+
+    private func downloadAndInstallApp(_ app: CatalogFace) async {
+        guard let url = app.downloadURL else { return }
+        appCatalogStatus = "Mengunduh \(app.name)…"
+        do {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            guard (response as? HTTPURLResponse)?.statusCode == 200, data.count > 1000 else {
+                appCatalogStatus = "Download \(app.name) gagal."
+                return
+            }
+            appCatalogStatus = nil
+            ble.installApp(data: data, fileName: app.name)
+        } catch {
+            appCatalogStatus = "Download gagal: \(error.localizedDescription)"
         }
     }
 
