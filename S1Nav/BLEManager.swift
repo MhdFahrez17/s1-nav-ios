@@ -474,14 +474,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         case (20, 0):
             handleAppList(command)
         case (20, 1):
-            handleInstallPrepareReply(command)
+            handleInstallPrepareReply(command, raw: body)
         case (20, 2):
             handleInstallResult(command, raw: body)
         case (20, 3):
             log("← Balasan hapus aplikasi diterima.")
             publishInstallStatus("Aplikasi terhapus (cek daftar).")
         case (22, 0):
-            handleUploadAck(command)
+            handleUploadAck(command, raw: body)
         case (4, 4):
             handleWatchfacePrepareReply(command)
         case (4, 5):
@@ -537,7 +537,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                     publishInstallProgress(Double(uploadIndex) / Double(max(uploadParts.count, 1)))
                     sendNextUploadPart()
                 } else {
-                    abortInstall("Watch menolak potongan upload \(uploadIndex + 1)/\(uploadParts.count). Install dibatalkan, sesi BLE tetap jalan.")
+                    abortInstall("Watch menolak potongan upload \(uploadIndex + 1)/\(uploadParts.count) di 0055. Install dibatalkan, sesi BLE tetap jalan. Screenshot log kirim ke Ben.")
                 }
                 return
             }
@@ -637,7 +637,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstalling(true)
         publishInstallProgress(0)
         publishInstallStatus("Menyiapkan install \(package.name) v\(package.versionCode) (\(package.data.count) byte)…")
-        log("→ Install prepare 20/1: \(package.package) v\(package.versionCode), \(package.data.count) byte")
+        log("→ [stage 1/4] Install prepare 20/1: \(package.package) v\(package.versionCode), \(package.data.count) byte")
         sendCommand(RPKCommands.prepareInstall(package))
         armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare install (20/1).")
     }
@@ -660,42 +660,70 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in self?.watchApps = apps }
     }
 
-    private func handleInstallPrepareReply(_ command: PBMessage) {
+    /// Ringkasan field protobuf untuk log diagnostik (tanpa isi blob:
+    /// tidak ada key/MAC/serial/md5 yang ikut tercetak).
+    private func fieldSummary(_ message: PBMessage?) -> String {
+        guard let message else { return "tidak ada" }
+        let vars = message.varints.keys.sorted().map { "\($0)=\(signed(message.varints[$0] ?? 0))" }
+        let blobs = message.blobs.keys.sorted().map { "\($0):\(message.blobs[$0]?.count ?? 0)B" }
+        return "varint[\(vars.joined(separator: ","))] blob[\(blobs.joined(separator: ","))]"
+    }
+
+    /// Varint protobuf bisa membawa int32/int64 negatif (mis. -1 =
+    /// 18446744073709551615). Tampilkan sebagai signed supaya terbaca.
+    private func signed(_ value: UInt64) -> String {
+        value > UInt64(Int64.max) ? String(Int64(bitPattern: value)) : String(value)
+    }
+
+    private func handleInstallPrepareReply(_ command: PBMessage, raw: Data) {
         guard installStage == .waitPrepare, let package = installPackage else {
             logThrottled("rpkprep", "← Balasan prepare install di luar sesi install, diabaikan.")
             return
         }
         let start = command.message(22)?.message(3)
-        let status = start?.varints[1] ?? UInt64.max
-        if let slice = start?.varints[2] {
-            log("← Prepare install: status \(status), expected_slice_length \(slice).")
-        } else {
-            log("← Prepare install: status \(status).")
+        log("← [diag] Prepare 20/1 raw \(raw.count)B, status100=\(command.varints[100].map { signed($0) } ?? "-"), rpk{\(fieldSummary(command.message(22)))}, start{\(fieldSummary(start))}")
+        guard let start else {
+            abortInstall("Balasan prepare install (20/1) tidak berisi rpkInstallStart. Screenshot log [diag] ini kirim ke Ben.")
+            return
         }
+        // Proto2: field optional yang tidak dikirim = nilai default 0.
+        // Di 0.2.7 field absen dibaca UInt64.max sehingga sukses (0)
+        // terlihat seperti penolakan errno -1.
+        let status = start.varints[1] ?? 0
+        log("← Prepare install: status \(signed(status))\(start.varints[1] == nil ? " (field absen = 0)" : ""), expected_slice_length \(start.varints[2].map { signed($0) } ?? "-").")
         guard status == 0 else {
-            abortInstall("Watch menolak prepare install (status \(status)). Mungkin versi sama/lebih rendah atau aplikasi sudah ada.")
+            abortInstall("Watch menolak prepare install (status \(signed(status))). Mungkin versi sama/lebih rendah atau aplikasi sudah ada.")
             return
         }
         installStage = .waitUploadAck
         publishInstallStatus("Prepare OK, minta izin upload file…")
-        log("→ Data-upload prepare 22/0 type 64…")
+        log("→ [stage 2/4] Data-upload prepare 22/0 type 64, size \(package.data.count), md5 raw 16B…")
         sendCommand(RPKCommands.prepareUpload(package))
         armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare upload (22/0).")
     }
 
-    private func handleUploadAck(_ command: PBMessage) {
+    private func handleUploadAck(_ command: PBMessage, raw: Data) {
         guard installStage == .waitUploadAck,
               let fileData = installPackage?.data ?? installFileData else {
             logThrottled("uplack", "← Balasan upload di luar sesi install, diabaikan.")
             return
         }
         let ack = command.message(24)?.message(2)
-        let errno = ack?.varints[2] ?? UInt64.max
-        let resume = ack?.varints[4] ?? 0
-        let chunkSize = ack?.varints[5].map { Int($0) }
-        log("← Upload ack: errno \(errno), resume \(resume), chunkSize \(chunkSize.map(String.init) ?? "tidak ada (pakai 2048)").")
+        log("← [diag] Upload ack 22/0 raw \(raw.count)B, status100=\(command.varints[100].map { signed($0) } ?? "-"), dataUpload{\(fieldSummary(command.message(24)))}, ack{\(fieldSummary(ack))}")
+        guard let ack else {
+            abortInstall("Balasan upload (22/0) tidak berisi dataUploadAck. Screenshot log [diag] ini kirim ke Ben.")
+            return
+        }
+        // Proto2: errno optional absen = default 0 = siap upload.
+        // Bug 0.2.7: absen dibaca UInt64.max (18446744073709551615)
+        // lalu dilaporkan sebagai penolakan watch, padahal watch
+        // sebenarnya mengizinkan upload.
+        let errno = ack.varints[2] ?? 0
+        let resume = ack.varints[4] ?? 0
+        let chunkSize = ack.varints[5].map { Int($0) }
+        log("← Upload ack: errno \(signed(errno))\(ack.varints[2] == nil ? " (field absen = 0, siap)" : ""), resume \(resume), chunkSize \(chunkSize.map(String.init) ?? "tidak ada (pakai 2048)").")
         guard errno == 0 else {
-            abortInstall("Watch menolak upload (errno \(errno): 1 sibuk, 2 sudah ada, 3 ruang penuh, 4 baterai rendah, 5 downgrade, 6 tidak didukung, 7 batas aplikasi).")
+            abortInstall("Watch menolak upload (errno \(signed(errno)): 1 sibuk, 2 sudah ada, 3 ruang penuh, 4 baterai rendah, 5 downgrade, 6 tidak didukung, 7 batas aplikasi, -1/255 error umum). Screenshot log [diag] kirim ke Ben.")
             return
         }
         guard resume == 0 else {
@@ -724,7 +752,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         uploadIndex = 0
         installStage = .uploading
         publishInstallStatus("Mengupload \(installPackage?.name ?? installFileName ?? "file"): \(total) potongan…")
-        log("→ Upload \(buffer.count) byte dalam \(total) potongan ke 0055…")
+        log("→ [stage 3/4] Upload Mass buffer \(buffer.count) byte (header 22B + file + crc32) dalam \(total) potongan slice \(sliceSize)B ke 0055…")
         armInstallTimeout(seconds: 120, message: "Upload .rpk timeout.")
         sendNextUploadPart()
     }
@@ -752,7 +780,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private func handleInstallResult(_ command: PBMessage, raw: Data) {
         let result = command.message(22)?.message(4)
         let code = result?.varints[1] ?? result?.varints.values.first
-        log("← Hasil install 20/2: code \(code.map(String.init) ?? "tidak terbaca") (raw \(raw.count) byte).")
+        log("← [stage 4/4] Hasil install 20/2: code \(code.map { signed($0) } ?? "tidak terbaca") (raw \(raw.count)B, result{\(fieldSummary(result))}, status100=\(command.varints[100].map { signed($0) } ?? "-")).")
         installTimeout?.cancel()
         let name = installPackage?.name ?? "Aplikasi"
         installStage = .idle
