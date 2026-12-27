@@ -361,17 +361,18 @@ struct WatchAppsView: View {
                     }
                 }
                 Section("Aplikasi bawaan S1 Nav") {
-                    Button("Install Kalkulator ke watch", systemImage: "plusminus") {
-                        ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
-                    }
-                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
-                    Button("Install S1 Nav Maps ke watch", systemImage: "map") {
+                    Button("Install Maps ke Watch S1", systemImage: "map.fill") {
                         ble.installBundledApp(resource: "S1NavMaps.rpk.b64", displayName: "S1 Nav Maps")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    Button("Install Kalkulator ke watch (tes kecil, opsional)", systemImage: "plusminus") {
+                        ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
                     }
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Button("Pilih file .rpk dari Files…") { showRpkPicker = true }
                         .disabled(!ble.isAuthenticated || ble.isInstallingApp)
-                    Text("Urutan aman: baca daftar aplikasi dulu, install Kalkulator (kecil), baru Maps. Layar iPhone tetap nyala + watch dekat selama upload.")
+                    Text("Urutan: baca daftar aplikasi dulu (read-only), lalu Install Maps ke Watch S1. Kalkulator cuma tes kecil opsional. Layar iPhone tetap nyala + watch dekat selama upload.")
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 Section("Katalog aplikasi komunitas") {
