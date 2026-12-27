@@ -362,6 +362,12 @@ struct XiaomiV1Channel {
     }
 
     mutating func send(_ message: Data) -> Output {
+        // Antrean dibatasi: tidak boleh ada loop yang menumpuk pesan.
+        guard queue.count < 16 else {
+            var out = Output()
+            out.events.append(.unexpected("antrean kirim penuh, pesan dibuang"))
+            return out
+        }
         queue.append(message)
         return sendNext()
     }
@@ -385,8 +391,13 @@ struct XiaomiV1Channel {
         }
         switch type {
         case 0:
+            let count = Int(b[4]) | Int(b[5]) << 8
+            guard count > 0, count <= 512 else {
+                out.events.append(.unexpected("jumlah potongan tidak masuk akal: \(count)"))
+                return out
+            }
             incomingEncrypted = b[3] == 1
-            expectedSlices = Int(b[4]) | Int(b[5]) << 8
+            expectedSlices = count
             slices = [:]
             out.writes.append(Data([0, 0, 1, 1]))
         case 1:

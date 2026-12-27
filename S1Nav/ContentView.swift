@@ -185,7 +185,7 @@ struct BLEView: View {
                             }
                             Spacer()
                             Button("Connect + Tes") { ble.connectAuthenticateAndTest(device) }
-                                .disabled(!ble.hasAuthKey)
+                                .disabled(!ble.hasAuthKey || ble.phase.isBusy || ble.isAuthenticated)
                         }
                     }
                     if let name = ble.connectedName {
@@ -198,16 +198,18 @@ struct BLEView: View {
                                                      body: "Belok kiri ke Jl. Braga\nTes BLE langsung S1 Nav")
                         }
                     }
-                    if ble.connectedName != nil || ble.isAuthenticated {
-                        Button("Lepas channel (balikkan ke Mi Fitness)", role: .destructive) {
-                            ble.releaseChannel()
-                        }
+                    Button(ble.phase.isBusy
+                           ? "Batalkan koneksi"
+                           : "Lepas channel (balikkan ke Mi Fitness)",
+                           role: .destructive) {
+                        ble.releaseChannel()
                     }
+                    .disabled(!ble.phase.isBusy && ble.connectedName == nil && !ble.isAuthenticated)
                 }
 
                 if !ble.logLines.isEmpty {
                     Section("Log BLE") {
-                        ForEach(Array(ble.logLines.enumerated()), id: \.offset) { _, line in
+                        ForEach(Array(ble.logLines.suffix(40).enumerated()), id: \.offset) { _, line in
                             Text(line).font(.caption.monospaced())
                         }
                     }
