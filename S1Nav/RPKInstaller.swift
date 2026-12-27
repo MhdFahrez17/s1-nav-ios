@@ -202,6 +202,27 @@ enum RPKCommands {
         return command(type: 20, subtype: 3, payloadField: 22, payload: rpk)
     }
 
+    /// Musik: metadata Command{18,11}, payload field 20 (media),
+    /// vhg field 8 -> {1: cig{1:id=md5,2:name,3:size,4:durationSec,
+    /// 5:album,6:artist}} (dex Mi Fitness v2.2 MusicPushImpl).
+    /// File dikirim Mass type 52 (3*16+4, terbukti dari MassDataSender
+    /// getDataTypeByte) lewat prepare 22/0 yang sama seperti RPK.
+    static func musicPrepare(md5: Data, name: String, size: Int, durationSec: Int) -> Data {
+        var song = PBWriter()
+        song.bytes(1, md5); song.string(2, name)
+        song.varint(3, UInt64(size)); song.varint(4, UInt64(max(0, durationSec)))
+        song.string(5, ""); song.string(6, "")
+        var wrap = PBWriter(); wrap.message(1, song)
+        var media = PBWriter(); media.message(8, wrap)
+        return command(type: 18, subtype: 11, payloadField: 20, payload: media)
+    }
+    static func musicConfig() -> Data { command(type: 18, subtype: 3) }
+    static func musicList(page: Int = 0) -> Data {
+        var q = PBWriter(); q.varint(1, UInt64(page))
+        var media = PBWriter(); media.message(6, q)
+        return command(type: 18, subtype: 10, payloadField: 20, payload: media)
+    }
+
     private static func command(type: UInt64, subtype: UInt64,
                                 payloadField: Int? = nil,
                                 payload: PBWriter? = nil) -> Data {

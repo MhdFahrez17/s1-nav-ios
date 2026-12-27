@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import MapKit
 import UniformTypeIdentifiers
@@ -355,6 +356,8 @@ struct WatchAppsView: View {
     @State private var showMusicPicker = false
     @State private var musicFileName: String?
     @State private var musicFileSize: Int?
+    @State private var musicData: Data?
+    @State private var musicDurationSec: Int = 0
 
     struct CatalogFace: Identifiable {
         let id: String
@@ -398,16 +401,33 @@ struct WatchAppsView: View {
                     Text("Urutan: baca daftar aplikasi dulu (read-only), lalu Install Maps ke Watch S1. Kalkulator cuma tes kecil opsional. Layar iPhone tetap nyala + watch dekat selama upload.")
                         .font(.footnote).foregroundStyle(.orange)
                 }
-                Section("Musik ke watch (dalam riset)") {
-                    Text("Upload musik belum diaktifkan: protokolnya sudah ketemu sebagian (metadata Command 18/11 + kirim file), tapi tipe data upload-nya belum terverifikasi, jadi S1 Nav tidak menebak kirim ke watch. Format yang didukung Mi Fitness: MP3/WAV.")
+                Section("Musik ke watch") {
+                    Text("Upload MP3/WAV langsung ke watch (protokol stock: metadata 18/11 + Mass type 52). Belum terverifikasi di S1 reguler — kalau gagal, screenshot log-nya. Cek dukungan dulu juga bisa.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Pilih file musik dari Files… (MP3/WAV)", systemImage: "music.note") { showMusicPicker = true }
                     if let musicFileName {
-                        Text("\(musicFileName) · \((musicFileSize ?? 0) / 1024) KB — siap, menunggu protokol upload terverifikasi.")
-                            .font(.footnote)
+                        let ext = (musicFileName as NSString).pathExtension.lowercased()
+                        if ext == "mp3" || ext == "wav" {
+                            Text("\(musicFileName) · \((musicFileSize ?? 0) / 1024) KB — siap diupload.")
+                                .font(.footnote)
+                        } else {
+                            Text("\(musicFileName) format .\(ext) tidak didukung watch (hanya MP3/WAV). Convert dulu ke MP3, mis. di PC/online converter, lalu pilih file MP3-nya. Ganti nama ekstensi saja tidak mengubah format.")
+                                .font(.footnote).foregroundStyle(.orange)
+                        }
                     }
-                    Button("Upload musik ke watch") {}
-                        .disabled(true)
+                    Button("Cek dukungan musik watch", systemImage: "music.note.list") {
+                        ble.probeMusicSupport()
+                    }
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    Button("Upload musik ke watch", systemImage: "arrow.up.circle.fill") {
+                        if let musicData, let musicFileName {
+                            ble.uploadMusic(data: musicData, fileName: musicFileName,
+                                            durationSec: musicDurationSec)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(musicData == nil || !ble.isAuthenticated || ble.isInstallingApp
+                              || !["mp3", "wav"].contains(((musicFileName ?? "") as NSString).pathExtension.lowercased()))
                 }
                 Section("Katalog aplikasi komunitas") {
                     Text("Katalog komunitas face.miwatch.de (dari Mi Fitness mod v2.2): hanya model + negara + jumlah yang dikirim, tanpa MAC/DID/akun. Kalau server tidak menjawab, katalog bawaan di atas tetap jalan.")
@@ -539,7 +559,15 @@ struct WatchAppsView: View {
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                     musicFileName = url.lastPathComponent
-                    musicFileSize = (try? Data(contentsOf: url).count) ?? nil
+                    musicData = try? Data(contentsOf: url)
+                    musicFileSize = musicData?.count
+                    musicDurationSec = 0
+                    let pickedURL = url
+                    Task {
+                        if let duration = try? await AVURLAsset(url: pickedURL).load(.duration) {
+                            musicDurationSec = Int(CMTimeGetSeconds(duration))
+                        }
+                    }
                 }
             }
             .fileImporter(isPresented: $showRpkPicker,
@@ -618,7 +646,7 @@ struct WatchAppsView: View {
         defer { appCatalogLoading = false }
         // Model string Mi Fitness untuk Watch S1 belum terkonfirmasi;
         // coba kandidat codename lalu nomor model global.
-        for model in ["midr.watch.k62", "M2112W1"] {
+        for model in ["midr.watch.k62a", "midr.watch.k62", "M2112W1", "M2108W1"] {
             let param: [String: Any] = ["count": 20, "country": "ID",
                                         "model": model, "next_key": ""]
             guard let json = try? JSONSerialization.data(withJSONObject: param),
@@ -643,7 +671,7 @@ struct WatchAppsView: View {
                 return
             }
         }
-        appCatalogStatus = "Server katalog menjawab tapi model Watch S1 belum dikenali server (model not found), atau server timeout. Pakai katalog bawaan S1 Nav di atas."
+        appCatalogStatus = "Server katalog menjawab model not found untuk semua kode S1 (dan model kontrol lain juga) — katalog ini tampaknya butuh perangkat terikat/MAC, yang sengaja tidak kami kirim. Pakai katalog bawaan S1 Nav di atas."
     }
 
     private func downloadAndInstallApp(_ app: CatalogFace) async {
