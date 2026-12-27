@@ -200,6 +200,24 @@ enum XiaomiCrypto {
 // MARK: - Auth + perintah
 
 enum XiaomiAuth {
+    /// CompanionDevice.device_type (field 1) di auth confirm langkah 3.
+    /// Nilai enum dari dokumentasi publik Freeband (findings.md §4.4,
+    /// merujuk skema protobuf publik): ANDROID=0, IOS=1, VELA=2,
+    /// OTHER=15. Hanya 0/1 yang dipakai di sini. Ini identitas sesi
+    /// yang diperkenalkan ulang tiap handshake; auth key + turunan
+    /// kunci sesi (HKDF dari auth key + nonce) tidak bergantung padanya.
+    enum CompanionDeviceType: UInt64 {
+        case android = 0
+        case iOS = 1
+
+        var logLabel: String {
+            switch self {
+            case .android: return "Android (device_type=0, EKSPERIMEN)"
+            case .iOS: return "iOS (device_type=1)"
+            }
+        }
+    }
+
     struct SessionKeys {
         let decryptionKey: Data   // watch -> iPhone
         let encryptionKey: Data   // iPhone -> watch
@@ -222,11 +240,15 @@ enum XiaomiAuth {
 
     /// Langkah 3: turunkan kunci sesi, verifikasi HMAC watch (nil = auth key
     /// salah), bangun Command{type 1, subtype 27, account.appConfirm(32)}.
-    /// CompanionDevice: device_type iOS (1), device_name, app_capability
-    /// 0xFFFFFFFF, dienkripsi AES-CCM counter 0.
+    /// CompanionDevice: device_type (default iOS=1; Android=0 hanya
+    /// untuk eksperimen gate install, lihat BLEManager), device_name,
+    /// app_capability 0xFFFFFFFF, dienkripsi AES-CCM counter 0.
+    /// Selain device_type, isi blob identik di kedua mode supaya
+    /// perbandingan A/B bersih satu variabel.
     static func confirmCommand(authKey: Data, phoneNonce: Data,
                                watchNonce: Data, watchHmac: Data,
-                               deviceName: String) -> (command: Data, keys: SessionKeys)? {
+                               deviceName: String,
+                               deviceType: CompanionDeviceType = .iOS) -> (command: Data, keys: SessionKeys)? {
         let okm = [UInt8](XiaomiCrypto.sessionKeyMaterial(authKey: authKey,
                                                           phoneNonce: phoneNonce,
                                                           watchNonce: watchNonce))
@@ -239,7 +261,9 @@ enum XiaomiAuth {
         else { return nil }
 
         var companion = PBWriter()
-        companion.varint(1, 1) // device_type = iOS
+        // Eksplisit juga untuk 0 (Android): PBWriter selalu menulis
+        // field-nya, jadi watch menerima 08 00, bukan field absen.
+        companion.varint(1, deviceType.rawValue) // device_type
         companion.string(3, deviceName)
         companion.varint(4, 0xFFFF_FFFF)
 

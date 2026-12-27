@@ -247,6 +247,22 @@ struct BLEView: View {
                 Section("2. Connect + auth + tes notifikasi") {
                     Text("Tutup Mi Fitness sepenuhnya dulu (swipe dari App Switcher), jangan unpair. Watch yang terhubung ke iPhone tidak muncul di scan, jadi app mengambilnya dari koneksi iOS. Selama S1 Nav memegang channel, Mi Fitness tidak bisa sync; tap Lepas channel untuk mengembalikan.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Toggle(isOn: Binding(
+                        get: { ble.useAndroidIdentityExperiment },
+                        set: { ble.setAndroidIdentityExperiment($0) })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("⚠️ Eksperimen: identitas Android saat auth")
+                            Text(ble.useAndroidIdentityExperiment
+                                 ? "NYALA — Connect+Tes berikutnya memperkenalkan diri ke watch sebagai Android (device_type=0), bukan iOS. Untuk tes apakah install aplikasi pihak ketiga digate identitas iOS. Tidak tersimpan: tutup-buka app kembali iOS. Auth key tidak berubah, tidak perlu re-pair; untuk balik: Lepas channel, matikan toggle, lalu Connect+Tes lagi."
+                                 : "Mati (normal iOS, device_type=1). Nyalakan hanya untuk tes install: lalu Connect+Tes, baru install Maps/Kalkulator di tab Aplikasi watch.")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    .disabled(ble.phase.isBusy || ble.isAuthenticated)
+                    if ble.isAuthenticated {
+                        Text("Sesi sekarang sudah auth sebagai \(ble.useAndroidIdentityExperiment ? "Android (eksperimen)" : "iOS"). Ganti identitas harus Lepas channel dulu, ubah toggle, lalu Connect+Tes lagi.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if ble.isScanning {
                         Button("Berhenti scan") { ble.stopScan() }
                     } else {

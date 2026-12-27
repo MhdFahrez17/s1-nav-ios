@@ -70,6 +70,13 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var installProgress: Double?
     @Published var installStatus: String?
     @Published var isInstallingApp = false
+    /// EKSPERIMEN gate install: kalau true, auth confirm Connect+Tes
+    /// berikutnya memperkenalkan diri sebagai Android (device_type=0)
+    /// alih-alih iOS (1). Default OFF, SENGAJA tidak dipersist
+    /// (tanpa UserDefaults/Keychain): tiap app dibuka ulang kembali
+    /// iOS, jadi identitas Android tidak bisa tertinggal diam-diam.
+    /// Hanya diubah dari UI/main lewat setAndroidIdentityExperiment.
+    @Published var useAndroidIdentityExperiment = false
 
     private let authLock = NSLock()
     private var authenticatedFlag = false
@@ -98,6 +105,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var pendingAfterAuth: [Data] = []
     private var notificationCounter: UInt32 = 0
     private var sessionGeneration = 0
+    /// Identitas companion untuk sesi connect yang sedang berjalan,
+    /// di-snapshot saat Connect+Tes ditekan (bleQueue saja). Toggle
+    /// yang diubah di tengah sesi tidak mengubah sesi ini.
+    private var sessionDeviceType: XiaomiAuth.CompanionDeviceType = .iOS
 
     private var connectWatchdog: DispatchWorkItem?
     private var authTimeout: DispatchWorkItem?
@@ -172,7 +183,22 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         bleQueue.async { [weak self] in self?.stopScanOnQueue() }
     }
 
+    /// Dipanggil dari UI/main. Nilai hanya berlaku untuk
+    /// Connect+Tes berikutnya; sesi yang sudah auth tidak berubah.
+    func setAndroidIdentityExperiment(_ enabled: Bool) {
+        useAndroidIdentityExperiment = enabled
+        bleQueue.async { [weak self] in
+            self?.log(enabled
+                ? "⚠️ EKSPERIMEN identitas Android DINYALAKAN: Connect+Tes berikutnya auth sebagai Android (device_type=0). Tidak tersimpan; tutup-buka app = kembali iOS."
+                : "Eksperimen identitas Android dimatikan: Connect+Tes berikutnya auth sebagai iOS (device_type=1).")
+        }
+    }
+
     func connectAuthenticateAndTest(_ device: DiscoveredDevice) {
+        // Snapshot di main sebelum masuk bleQueue: toggle yang
+        // diubah setelah tombol ditekan tidak ikut sesi ini.
+        let deviceType: XiaomiAuth.CompanionDeviceType =
+            useAndroidIdentityExperiment ? .android : .iOS
         bleQueue.async { [weak self] in
             guard let self, !self.phaseInternal.isBusy,
                   self.phaseInternal != .authenticated else {
@@ -184,6 +210,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 id: self.notificationCounter, appName: "S1 Nav",
                 title: "➡️ 120 m",
                 body: "Belok kanan ke Jl. Asia Afrika\nTes BLE langsung S1 Nav #\(self.notificationCounter)")]
+            self.sessionDeviceType = deviceType
+            self.log("Connect+Tes: identitas companion sesi ini = \(deviceType.logLabel).")
             self.connectOnQueue(device)
         }
     }
@@ -503,7 +531,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             guard let result = XiaomiAuth.confirmCommand(
                 authKey: authKey, phoneNonce: phoneNonce,
                 watchNonce: watchNonce, watchHmac: watchHmac,
-                deviceName: "S1 Nav") else {
+                deviceName: "S1 Nav",
+                deviceType: sessionDeviceType) else {
                 if keyIndex + 1 < candidateKeys.count {
                     keyIndex += 1
                     log("HMAC tidak cocok, coba kandidat key berikutnya…")
@@ -514,7 +543,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
             for uuid in Array(channels.keys) { channels[uuid]?.keys = result.keys }
-            log("→ Auth langkah 3 (confirm, device_type iOS)")
+            log("→ Auth langkah 3 (confirm, identitas \(sessionDeviceType.logLabel))")
             sendCommand(result.command)
         case (1, 27):
             guard phaseInternal == .authenticating else {
@@ -529,7 +558,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             if keyIndex < candidateKeys.count {
                 KeychainStore.promoteAuthKey(candidateKeys[keyIndex])
             }
-            log("✅ Auth BLE berhasil. S1 Nav memegang channel; Mi Fitness tidak bisa sync sampai channel dilepas.")
+            log("✅ Auth BLE berhasil (identitas sesi: \(sessionDeviceType.logLabel)). S1 Nav memegang channel; Mi Fitness tidak bisa sync sampai channel dilepas.")
             self.enableUploadChannel()
             let pending = pendingAfterAuth
             pendingAfterAuth = []
