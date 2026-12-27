@@ -128,6 +128,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var uploadParts: [Data] = []
     private var uploadIndex = 0
     private var installTimeout: DispatchWorkItem?
+    private var listAppsReplied = true
 
     private var packetWindowStart = Date.distantPast
     private var packetsInWindow = 0
@@ -195,8 +196,18 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self?.publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru daftar aplikasi bisa dibaca.")
                 return
             }
-            self.log("→ Minta daftar aplikasi watch (20/0, read-only)…")
+            self.log("→ [diag] Minta daftar aplikasi watch (20/0 bare, read-only)…")
+            self.publishInstallStatus("Membaca daftar aplikasi watch (20/0)…")
+            self.listAppsReplied = false
             self.sendCommand(RPKCommands.listApps())
+            let generation = self.sessionGeneration
+            self.bleQueue.asyncAfter(deadline: .now() + 10) { [weak self] in
+                guard let self, self.sessionGeneration == generation,
+                      self.phaseInternal == .authenticated, !self.listAppsReplied
+                else { return }
+                self.log("← [diag] 20/0 TIDAK dijawab watch dalam 10 detik. Type 20 mungkin tidak didukung firmware S1 reguler ini, atau butuh payload lain. Screenshot log ini kirim ke Ben.")
+                self.publishInstallStatus("Watch tidak menjawab daftar aplikasi (20/0) dalam 10 detik. Install Maps tetap bisa dicoba; screenshot log [diag] kirim ke Ben.")
+            }
         }
     }
 
@@ -472,7 +483,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 log("→ Notifikasi tes terkirim. Cek watch: harus muncul + getar.")
             }
         case (20, 0):
-            handleAppList(command)
+            handleAppList(command, raw: body)
         case (20, 1):
             handleInstallPrepareReply(command, raw: body)
         case (20, 2):
@@ -642,8 +653,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare install (20/1).")
     }
 
-    private func handleAppList(_ command: PBMessage) {
-        let infos = command.message(22)?.message(1)?.blobsList[1] ?? []
+    private func handleAppList(_ command: PBMessage, raw: Data) {
+        listAppsReplied = true
+        let rpk = command.message(22)
+        log("← [diag] Daftar aplikasi 20/0 raw \(raw.count)B, status100=\(command.varints[100].map { signed($0) } ?? "-"), cmd{\(fieldSummary(command))}, rpk{\(fieldSummary(rpk))}, list{\(fieldSummary(rpk?.message(1)))}")
+        // Bentuk utama: rpk(22).rpkList(1).rpkInfo(1)[]. Cadangan toleran:
+        // rpk(22).rpkInfo(1)[] langsung, kalau firmware S1 beda nesting.
+        var infos = rpk?.message(1)?.blobsList[1] ?? []
+        if infos.isEmpty { infos = rpk?.blobsList[1] ?? [] }
         var apps: [WatchApp] = []
         for raw in infos {
             guard let info = PBMessage(raw),
@@ -656,7 +673,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 canRemove: (info.varints[4] ?? 0) != 0,
                 sha: info.blobs[2] ?? Data()))
         }
-        log("← Daftar aplikasi watch: \(apps.count) aplikasi.")
+        log("← Daftar aplikasi watch: \(apps.count) aplikasi\(apps.isEmpty ? " (kosong/tidak terbaca — lihat [diag] di atas)" : ": " + apps.map { "\($0.name) v\($0.versionCode)" }.joined(separator: ", ")).")
+        publishInstallStatus(apps.isEmpty
+            ? "Daftar aplikasi kosong/tidak terbaca dari watch. Screenshot log [diag] kirim ke Ben."
+            : "Daftar aplikasi terbaca: \(apps.count) aplikasi.")
         DispatchQueue.main.async { [weak self] in self?.watchApps = apps }
     }
 
