@@ -73,7 +73,7 @@ struct SettingsView: View {
                         Text(permissionMessage).font(.footnote).foregroundStyle(.secondary)
                     }
 
-                    Text("Tes ini mengirim notifikasi contoh (⬅️/➡️ + jarak + jalan). " +
+                    Text("Tes ini mengirim notifikasi contoh (<< KIRI / >> KANAN + jarak + jalan). " +
                          "Supaya sampai ke Watch S1: buka Mi Fitness > perangkat > " +
                          "Notifikasi aplikasi, lalu izinkan notifikasi dari S1 Nav. " +
                          "Kalau notifikasi muncul di iPhone tapi tidak di watch, " +
@@ -128,10 +128,10 @@ struct SettingsView: View {
 
     private func previewText(_ style: ScreenStyle) -> String {
         switch style {
-        case .lengkap: return "➡️ 120 m • sisa 1,4 km\nBelok kanan ke\nJl. Asia Afrika"
-        case .duaBelokan: return "➡️ 120 m\nBelok kanan…\nLalu ⬅️ 350 m"
+        case .lengkap: return ">> KANAN 120 m - sisa 1,4 km\nBelok kanan ke\nJl. Asia Afrika"
+        case .duaBelokan: return ">> KANAN 120 m\nBelok kanan...\nLalu << KIRI 350 m"
         case .peta: return "🗺️ peta rute\n(butuh BLE\nlangsung)"
-        case .dasbor: return "➡️ 120 m\nBelok kanan ke\nJl. Asia Afrika"
+        case .dasbor: return ">> KANAN 120 m\nBelok kanan ke\nJl. Asia Afrika"
         }
     }
 }

@@ -115,7 +115,7 @@ struct NavigationTab: View {
                 }
 
                 Section("Notif panah ke watch") {
-                    Button(nav.isApproachTestRunning ? "Batalkan tes pendekatan" : "⬅️⬅️ Tes pendekatan notif 300→20 m") {
+                    Button(nav.isApproachTestRunning ? "Batalkan tes pendekatan" : "<< KIRI Tes pendekatan notif 300-20 m") {
                         nav.runApproachTest()
                     }
                     if let title = nav.lastNotificationTitle {
@@ -403,7 +403,7 @@ struct WatchAppsView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Button("Install Kalkulator ke watch (tes kecil, opsional)", systemImage: "plusminus") {
-                        ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
+                        ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator", skipUploadPrepare: true)
                     }
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     HStack {
@@ -417,6 +417,8 @@ struct WatchAppsView: View {
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 Section("Musik ke watch") {
+                    Text("Taruh watch di charger dulu sebelum upload musik, biar baterai tidak jadi alasan gagal di tengah jalan.")
+                        .font(.footnote.bold()).foregroundStyle(.orange)
                     Text("Upload MP3/WAV langsung ke watch (protokol stock: auto-probe 18/3+18/10, metadata 18/11 + Mass type 52). Kalau gagal, screenshot baris DIAG MUSIK kuning di Status atas — itu cukup.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if let diag = ble.musicDiagStatus {

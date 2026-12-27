@@ -77,6 +77,24 @@ enum Maneuver: Equatable {
         }
     }
 
+    /// Label ASCII untuk layar watch: font watch me-render emoji
+    /// panah sebagai **** (terbukti di S1), jadi string ke watch
+    /// WAJIB ASCII. Emoji arrowGlyph hanya untuk UI iPhone.
+    var watchLabel: String {
+        switch self {
+        case .straight: return "^^ LURUS"
+        case .slightLeft: return "< KIRI"
+        case .slightRight: return "> KANAN"
+        case .left: return "<< KIRI"
+        case .right: return ">> KANAN"
+        case .sharpLeft: return "<< KIRI tajam"
+        case .sharpRight: return ">> KANAN tajam"
+        case .uTurnLeft, .uTurnRight: return "U-TURN"
+        case .roundabout: return "BUNDARAN"
+        case .arrive: return "SAMPAI"
+        }
+    }
+
     /// Simbol SF untuk tampilan di iPhone.
     var sfSymbol: String {
         switch self {
@@ -145,6 +163,7 @@ struct NavStep: Identifiable, Equatable {
     var maneuver: Maneuver { Maneuver.parse(instruction: instruction) }
     var arrowSymbol: String { maneuver.sfSymbol }
     var arrowEmoji: String { maneuver.arrowGlyph }
+    var watchLabel: String { maneuver.watchLabel }
 }
 
 func formatDistance(_ meters: Double) -> String {

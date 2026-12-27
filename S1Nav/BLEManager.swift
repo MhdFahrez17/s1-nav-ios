@@ -14,18 +14,19 @@ import CryptoKit
 /// Mi Fitness/activity bisa membanjiri main thread sampai layar tidak
 /// bisa disentuh.
 ///
-/// Hanya 0051 (command read: balasan watch) + 0052 (command write: perintah
-/// HP + ack) yang di-subscribe — itu yang dibutuhkan auth + notifikasi
-/// menurut docs/BLE-V1.md Freeband. 0053 (activity) dan 0055 (upload)
-/// sengaja TIDAK di-subscribe supaya banjir data aktivitas tidak masuk.
+/// 0051 (command read) + 0052 (command write) + 0053 (activity, 0.2.32:
+/// di-subscribe seperti stock, isinya diabaikan) yang di-subscribe sejak
+/// connect. 0055 (upload) tetap hanya setelah auth (anti-freeze: jangan
+/// enable 0055 pre-auth).
 ///
 /// Protokol: lihat XiaomiProtocol.swift (fakta dari Freeband MIT).
 final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     static let fe95 = CBUUID(string: "FE95")
     static let v1Read = CBUUID(string: "0051")
     static let v1Write = CBUUID(string: "0052")
+    static let v1Activity = CBUUID(string: "0053")
     static let v1Upload = CBUUID(string: "0055")
-    private static let subscribeOrder = [v1Write, v1Read]
+    private static let subscribeOrder = [v1Write, v1Read, v1Activity]
 
     enum Phase: Equatable {
         case idle
@@ -156,6 +157,11 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var musicDiagPrepare = "18/11 —"
     private var musicDiagAck = "22/0 —"
     private var musicDiagResult = "18/12 —"
+    private var musicDiagParts = "seg=- parts 0/0"
+    /// Diskriminator 0.2.32: Calculator skip 22/0 (20/1 -> upload
+    /// langsung); Maps tetap jalur 22/0 + fallback. Kalau Maps code1
+    /// tapi Calc jalan => 22/0 yang meracuni sesi.
+    private var installSkipUploadPrepare = false
     private var musicUploadToken = 0
     private var lastTurnKey = ""
     private var lastTurnAt = Date.distantPast
@@ -227,7 +233,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.notificationCounter &+= 1
             self.pendingAfterAuth = [XiaomiAuth.notificationCommand(
                 id: self.notificationCounter, appName: "S1 Nav",
-                title: "➡️ 120 m",
+                title: ">> KANAN 120 m",
                 body: "Belok kanan ke Jl. Asia Afrika\nTes BLE langsung S1 Nav #\(self.notificationCounter)")]
             self.sessionDeviceType = deviceType
             self.pendingInstallAfterRefresh = nil
@@ -277,7 +283,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             let n = self.notificationCounter
             self.sendCommand(XiaomiAuth.notificationCommand(
                 id: n, appName: "S1 Nav",
-                title: "⬅️ 80 m (tes #\(n))",
+                title: "<< KIRI 80 m (tes #\(n))",
                 body: "Belok kiri ke Jl. Braga\nTes BLE langsung S1 Nav #\(n)"))
             self.log("→ Notifikasi tes manual #\(n) terkirim (bypass dedup).")
         }
@@ -311,14 +317,15 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    func installBundledApp(resource: String, displayName: String) {
+    func installBundledApp(resource: String, displayName: String,
+                           skipUploadPrepare: Bool = false) {
         bleQueue.async { [weak self] in
             guard let self else { return }
             guard let package = RPKPackage.bundled(resource: resource) else {
                 self.publishInstallStatus("Paket \(displayName) bawaan app rusak/tidak ketemu.")
                 return
             }
-            self.beginInstall(package)
+            self.beginInstall(package, skipUploadPrepare: skipUploadPrepare)
         }
     }
 
@@ -363,6 +370,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.musicDiagPrepare = "18/11 …"
             self.musicDiagAck = "22/0 —"
             self.musicDiagResult = "18/12 —"
+            self.musicDiagParts = "seg=- parts 0/0"
             self.publishMusicDiag()
             self.publishInstalling(true); self.publishInstallProgress(0)
             self.publishInstallStatus("Cek dukungan musik (18/3 + 18/10), lalu upload \(fileName) (\(data.count / 1024) KB)…")
@@ -419,7 +427,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func publishMusicDiag() {
-        let line = "DIAG MUSIK: \(musicDiagProbe) | \(musicDiagPrepare) | \(musicDiagAck) | \(musicDiagResult)"
+        let line = "DIAG MUSIK: \(musicDiagProbe) | \(musicDiagPrepare) | \(musicDiagAck) | \(musicDiagResult) | \(musicDiagParts)"
         DispatchQueue.main.async { [weak self] in self?.musicDiagStatus = line }
     }
 
@@ -684,7 +692,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 log("[diag] Sesi segar, lanjut install \(resume.name) otomatis.")
                 publishInstallStatus("Sesi diperbarui, lanjut install \(resume.name)…")
                 bleQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.beginInstall(resume, allowRefresh: false)
+                    self?.beginInstall(resume, allowRefresh: false, skipUploadPrepare: self?.installSkipUploadPrepare)
                 }
             }
         case (20, 0):
@@ -749,6 +757,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         case .message(let body):
             if uuid == Self.v1Read || uuid == Self.v1Write {
                 handleCommand(body)
+            } else if uuid == Self.v1Activity {
+                // 0053 activity: di-subscribe seperti stock, isi diabaikan.
+                logThrottled("activity53", "← 0053 \(body.count) byte (diabaikan)", interval: 30)
             } else {
                 logThrottled("activity", "← \(uuid.uuidString) \(body.count) byte (diabaikan)")
             }
@@ -757,6 +768,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             if uuid == Self.v1Upload, installStage == .uploading {
                 if accepted {
                     uploadIndex += 1
+                    if installFileType == 52 {
+                        musicDiagParts = "seg=\(expectedSliceLength.map(String.init) ?? "-") parts \(uploadIndex)/\(uploadParts.count)"
+                        publishMusicDiag()
+                    }
                     publishInstallProgress(Double(uploadIndex) / Double(max(uploadParts.count, 1)))
                     sendNextUploadPart()
                 } else {
@@ -842,7 +857,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func beginInstall(_ package: RPKPackage, allowRefresh: Bool = true) {
+    private func beginInstall(_ package: RPKPackage, allowRefresh: Bool = true,
+                              skipUploadPrepare: Bool? = nil) {
+        if let skipUploadPrepare { installSkipUploadPrepare = skipUploadPrepare }
         guard phaseInternal == .authenticated else {
             publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru install \(package.name).")
             return
@@ -1007,6 +1024,15 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         expectedSliceLength = start.varints[2].map { Int($0) }
+        if installSkipUploadPrepare {
+            // Diskriminator Calculator: TANPA 22/0 sama sekali.
+            let segment = expectedSliceLength ?? 4000
+            log("[diag] SKIP 22/0 (diskriminator Calculator): 20/1 langsung upload 0055, segmentLength=\(segment).")
+            publishInstallStatus("Prepare OK, upload langsung tanpa 22/0 (diskriminator)…")
+            enableUploadChannel()
+            startUpload(fileData: package.data, chunkSize: segment)
+            return
+        }
         sendUploadPrepareVariant(package)
     }
 
@@ -1056,8 +1082,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             // varian md5/size, jadi ikuti fallback stock itu.
             if command.varints[100] == 1 {
                 // Stock MassDataDispatcher.o(): expectedSlice<=0
-                // -> default 4096. Musik tidak punya slice dari
-                // 18/11 (field2-nya massId, bukan segment).
+                // -> default 4096. Musik: segment dari 18/11 field2
+                // (4000, lihat handleMusicPrepareReply).
                 let fallbackChunk = expectedSliceLength ?? (installFileType == 52 ? 4096 : 4000)
                 log("[diag] 22/0 status100=1 (NOT_SUPPORT) — fallback stock: langsung upload chunk 0055, segmentLength=\(fallbackChunk).")
                 startUpload(fileData: fileData, chunkSize: fallbackChunk)
@@ -1100,7 +1126,13 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         let buffer = RPKPackage.massBuffer(fileType: installFileType, data: fileData)
-        let sliceSize = size - 4
+        // 0.2.32 TRANSPORT: segmentLength watch (mis. 4000) adalah
+        // panjang PAYLOAD per potongan, BUKAN termasuk header 4B.
+        // Dulu slice=size-4 (3996) -> reassembly watch bergeser/
+        // berlubang -> code 1 semua paket. Sekarang slice = segment
+        // persis; part = header 4B (total/index u16LE 1-based) +
+        // payload segment byte. Satu potongan in-flight, tunggu ack.
+        let sliceSize = size
         let total = (buffer.count + sliceSize - 1) / sliceSize
         guard total <= 65535 else {
             abortInstall("File terlalu besar untuk protokol upload ini.")
@@ -1116,7 +1148,11 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         uploadIndex = 0
         installStage = .uploading
         publishInstallStatus("Mengupload \(installPackage?.name ?? installFileName ?? "file"): \(total) potongan…")
-        log("→ [stage 3/4] Upload Mass buffer \(buffer.count) byte (header 22B + file + crc32) dalam \(total) potongan slice \(sliceSize)B ke 0055…")
+        log("→ [stage 3/4] Upload Mass buffer \(buffer.count) byte (header 22B + file + crc32) dalam \(total) potongan payload slice \(sliceSize)B (=segment, part=4B header+\(sliceSize)B) ke 0055…")
+        if installFileType == 52 {
+            musicDiagParts = "seg=\(sliceSize) parts 0/\(total)"
+            publishMusicDiag()
+        }
         armInstallTimeout(seconds: max(120, Double(total) * 2), message: "Upload timeout.")
         sendNextUploadPart()
     }
@@ -1213,9 +1249,13 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         // Stock: onSuccess hanya lanjut kalau media field9 ada;
         // status a: 0=lanjut sendFile, 2=DUPLICATED (dianggap
         // sukses, tidak upload), 3=LOW_STORAGE, lain=gagal.
-        // Field2 b = massId/taskId untuk sendFile, BUKAN
-        // segmentLength (segment dari ack 22/0 / default 4096).
-        musicDiagPrepare = "18/11 status100=\(status100) status=\(reply?.varints[1].map { signed($0) } ?? "tanpa-reply") massId=\(reply?.varints[2].map(String.init) ?? "-")"
+        // 0.2.32: field2 (4000 di S1) diperlakukan segmentLength
+        // payload (bukan cuma massId): kalau 512..8192, simpan
+        // sebagai expectedSliceLength untuk slice persis.
+        if let f2 = reply?.varints[2], (512...8192).contains(Int(f2)) {
+            expectedSliceLength = Int(f2)
+        }
+        musicDiagPrepare = "18/11 status100=\(status100) status=\(reply?.varints[1].map { signed($0) } ?? "tanpa-reply") seg=\(expectedSliceLength.map(String.init) ?? "-") f2=\(reply?.varints[2].map(String.init) ?? "-")"
         publishMusicDiag()
         guard installStage == .waitMusicPrepare, let data = installFileData else { return }
         guard let reply, let status = reply.varints[1] else {
@@ -1233,8 +1273,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         guard status == 0 else {
             abortInstall("Watch menolak prepare musik (18/11 status \(signed(status)), status100=\(status100)). Screenshot baris DIAG MUSIK kirim ke Ben."); return }
         installStage = .waitUploadAck
-        publishInstallStatus("Prepare musik OK (massId \(reply.varints[2].map(String.init) ?? "-")), minta izin upload 22/0 type 52…")
-        log("→ Musik upload prepare 22/0 type 52, massId=\(reply.varints[2].map(String.init) ?? "-")")
+        publishInstallStatus("Prepare musik OK (segment \(expectedSliceLength.map(String.init) ?? "-")), minta izin upload 22/0 type 52…")
+        log("→ Musik upload prepare 22/0 type 52, segment=\(expectedSliceLength.map(String.init) ?? "-") (f2=\(reply.varints[2].map(String.init) ?? "-"))")
         sendCommand(RPKCommands.prepareUpload(fileType: 52,
             md5: Data(Insecure.MD5.hash(data: data)), size: data.count))
         armInstallTimeout(seconds: 20, message: "Watch tidak menjawab prepare upload musik (22/0). Screenshot baris DIAG MUSIK kirim ke Ben.")
@@ -1305,6 +1345,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         if installFileType == 52 {
             musicDiagResult = musicDiagResult.hasSuffix("—") || musicDiagResult.hasSuffix("…")
                 ? "18/12 — (berhenti: \(message.prefix(60))…)" : musicDiagResult
+            musicDiagParts = "seg=\(expectedSliceLength.map(String.init) ?? "-") parts \(uploadIndex)/\(uploadParts.count) abort: \(message.prefix(60))"
             publishMusicDiag()
         }
         installTimeout?.cancel()
@@ -1558,7 +1599,7 @@ extension BLEManager: CBPeripheralDelegate {
             failOnQueue("Service FE95 tidak ada di perangkat ini.")
             return
         }
-        peripheral.discoverCharacteristics([Self.v1Read, Self.v1Write, Self.v1Upload], for: service)
+        peripheral.discoverCharacteristics([Self.v1Read, Self.v1Write, Self.v1Activity, Self.v1Upload], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral,
@@ -1570,14 +1611,14 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
         let found = service.characteristics ?? []
-        log("FE95: \(found.map { $0.uuid.uuidString }.joined(separator: ", ")) (0051/0052 sekarang, 0055 setelah auth untuk install .rpk)")
+        log("FE95: \(found.map { $0.uuid.uuidString }.joined(separator: ", ")) (0051/0052/0053 sekarang, 0055 setelah auth untuk install .rpk)")
         let required = [Self.v1Read, Self.v1Write]
         guard required.allSatisfy({ uuid in found.contains { $0.uuid == uuid } }) else {
             failOnQueue("Channel V1 (0051/0052) tidak lengkap. Watch ini mungkin channel lain; kirim log ini ke Ben.")
             return
         }
         let maxWrite = peripheral.maximumWriteValueLength(for: .withoutResponse)
-        log("Channel BLE V1, write maks \(maxWrite) byte. Nyalakan notify 0052+0051…")
+        log("Channel BLE V1, write maks \(maxWrite) byte. Nyalakan notify 0052+0051+0053…")
         characteristics = [:]
         channels = [:]
         uploadCharacteristic = found.first { $0.uuid == Self.v1Upload }
@@ -1595,6 +1636,10 @@ extension BLEManager: CBPeripheralDelegate {
         guard peripheral == self.peripheral,
               characteristics[characteristic.uuid] != nil else { return }
         if let error {
+            if characteristic.uuid == Self.v1Activity {
+                log("Notify 0053 gagal (tidak fatal, isi 0053 memang diabaikan): \(error.localizedDescription)")
+                return
+            }
             failOnQueue("Notify \(characteristic.uuid.uuidString) gagal: \(error.localizedDescription). Tutup Mi Fitness lalu coba lagi.")
             return
         }

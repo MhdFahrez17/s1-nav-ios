@@ -96,22 +96,21 @@ enum NotificationSender {
         return "\(Int(rounded)) m"
     }
 
-    /// Format BandNav: judul = panah besar digandakan + jarak ke
-    /// manuver ("⬅️⬅️ 80 m"), isi = instruksi/jalan + langkah
-    /// sesudahnya. `distanceMeters` adalah jarak tersisa menuju
-    /// manuver `step` (bukan panjang langkahnya).
+    /// Judul = label ASCII + jarak ("<< KIRI 20 m"), isi =
+    /// instruksi/jalan + langkah sesudahnya ("Lalu >> KANAN
+    /// 350 m - ..."). ASCII wajib: font watch = **** untuk emoji.
+    /// `distanceMeters` jarak tersisa menuju manuver `step`.
     static func formatted(step: NavStep, distanceMeters: Double,
                           nextStep: NavStep?, style: ScreenStyle,
                           remainingMeters: Double,
                           urgent: Bool = false) -> (title: String, body: String) {
-        let glyph = step.arrowEmoji
-        let title = "\(glyph)\(glyph) \(titleDistance(distanceMeters))"
+                let title = "\(step.watchLabel) \(titleDistance(distanceMeters))"
         var body = (urgent ? "Sebentar lagi: " : "") + step.instruction
         if let notice = step.notice, style == .lengkap {
             body += "\n\(notice)"
         }
         if let next = nextStep {
-            body += "\nLalu \(next.arrowEmoji) \(titleDistance(next.distanceMeters)) — \(next.instruction)"
+            body += "\nLalu \(next.watchLabel) \(titleDistance(next.distanceMeters)) - \(next.instruction)"
         }
         if style == .lengkap {
             body += "\nSisa \(formatDistance(remainingMeters))"
