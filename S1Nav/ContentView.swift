@@ -531,12 +531,19 @@ struct WatchAppsView: View {
         defer { catalogLoading = false }
         catalogStatus = "Menghubungi server katalog watchface…"
         var sawResponse = false
+        // Bentuk benar dari analisis APK mod (Drive): POST form-encoded
+        // ke https://miwatch.conversmod.ru/api/<op> dengan field
+        // model, firmware_version, page, size. GET api/watchface/
+        // yang lama salah. Hanya model+firmware, tanpa MAC/DID.
         for model in ["M2112W1", "midr.watch.k62"] {
             for op in ["get_hot_watchface_list", "get_watchface_list"] {
-                let text = "https://miwatch.conversmod.ru/api/watchface/\(op)?model=\(model)&page=1&language=en&firmware_version=1.4.174"
-                guard let url = URL(string: text) else { continue }
+                guard let url = URL(string: "https://miwatch.conversmod.ru/api/\(op)") else { continue }
                 var request = URLRequest(url: url, timeoutInterval: 8)
+                request.httpMethod = "POST"
+                request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
                 request.setValue("S1Nav/0.2", forHTTPHeaderField: "User-Agent")
+                let form = "model=\(model)&firmware_version=1.4.174&page=1&size=20"
+                request.httpBody = Data(form.utf8)
                 guard let (data, response) = try? await URLSession.shared.data(for: request)
                 else { continue }
                 sawResponse = true
