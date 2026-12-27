@@ -352,6 +352,9 @@ struct WatchAppsView: View {
     @State private var catalogApps: [CatalogFace] = []
     @State private var appCatalogStatus: String?
     @State private var appCatalogLoading = false
+    @State private var showMusicPicker = false
+    @State private var musicFileName: String?
+    @State private var musicFileSize: Int?
 
     struct CatalogFace: Identifiable {
         let id: String
@@ -386,11 +389,6 @@ struct WatchAppsView: View {
                     }
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     HStack {
-                        Label("Musik (music player)", systemImage: "music.note")
-                        Spacer()
-                        Text("Segera").font(.caption).foregroundStyle(.secondary)
-                    }
-                    HStack {
                         Label("Kalender", systemImage: "calendar")
                         Spacer()
                         Text("Segera").font(.caption).foregroundStyle(.secondary)
@@ -400,8 +398,19 @@ struct WatchAppsView: View {
                     Text("Urutan: baca daftar aplikasi dulu (read-only), lalu Install Maps ke Watch S1. Kalkulator cuma tes kecil opsional. Layar iPhone tetap nyala + watch dekat selama upload.")
                         .font(.footnote).foregroundStyle(.orange)
                 }
+                Section("Musik ke watch (dalam riset)") {
+                    Text("Upload musik belum diaktifkan: protokolnya sudah ketemu sebagian (metadata Command 18/11 + kirim file), tapi tipe data upload-nya belum terverifikasi, jadi S1 Nav tidak menebak kirim ke watch. Format yang didukung Mi Fitness: MP3/WAV.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("Pilih file musik dari Files… (MP3/WAV)", systemImage: "music.note") { showMusicPicker = true }
+                    if let musicFileName {
+                        Text("\(musicFileName) · \((musicFileSize ?? 0) / 1024) KB — siap, menunggu protokol upload terverifikasi.")
+                            .font(.footnote)
+                    }
+                    Button("Upload musik ke watch") {}
+                        .disabled(true)
+                }
                 Section("Katalog aplikasi komunitas") {
-                    Text("Percobaan katalog conversmod: hanya model + negara + jumlah yang dikirim, tanpa MAC/DID/akun. Kalau server tidak menjawab, katalog bawaan di atas tetap jalan.")
+                    Text("Katalog komunitas face.miwatch.de (dari Mi Fitness mod v2.2): hanya model + negara + jumlah yang dikirim, tanpa MAC/DID/akun. Kalau server tidak menjawab, katalog bawaan di atas tetap jalan.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button(appCatalogLoading ? "Memuat katalog aplikasi…" : "Muat katalog aplikasi") {
                         Task { await loadAppCatalog() }
@@ -523,6 +532,16 @@ struct WatchAppsView: View {
                     }
                 }
             }
+            .fileImporter(isPresented: $showMusicPicker,
+                          allowedContentTypes: [.audio, .mp3, .wav],
+                          allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    musicFileName = url.lastPathComponent
+                    musicFileSize = (try? Data(contentsOf: url).count) ?? nil
+                }
+            }
             .fileImporter(isPresented: $showRpkPicker,
                           allowedContentTypes: [.data],
                           allowsMultipleSelection: false) { result in
@@ -604,7 +623,7 @@ struct WatchAppsView: View {
                                         "model": model, "next_key": ""]
             guard let json = try? JSONSerialization.data(withJSONObject: param),
                   let jsonText = String(data: json, encoding: .utf8),
-                  let url = URL(string: "https://www.conversmod.ru/micolor/api/get_watch_app_list")
+                  let url = URL(string: "https://face.miwatch.de/api/v2/get_watch_app_list")
             else { continue }
             var request = URLRequest(url: url, timeoutInterval: 10)
             request.httpMethod = "POST"
@@ -624,7 +643,7 @@ struct WatchAppsView: View {
                 return
             }
         }
-        appCatalogStatus = "Server katalog aplikasi komunitas tidak menjawab (timeout). Pakai katalog bawaan S1 Nav di atas, atau tap muat lagi nanti."
+        appCatalogStatus = "Server katalog menjawab tapi model Watch S1 belum dikenali server (model not found), atau server timeout. Pakai katalog bawaan S1 Nav di atas."
     }
 
     private func downloadAndInstallApp(_ app: CatalogFace) async {
