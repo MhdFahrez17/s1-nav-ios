@@ -440,7 +440,7 @@ struct WatchAppsView: View {
                 Section("Watchface (katalog komunitas)") {
                     Text("Katalog dari miwatch.conversmod.ru. App hanya mengirim model watch (M2112W1), tanpa MAC/DID/akun. Install watchface via BLE belum terverifikasi di S1.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Button(catalogLoading ? "Memuat katalog…" : "Muat katalog watchface") {
+                    Button(catalogLoading ? "Memuat katalog…" : (catalogStatus?.contains("tidak menjawab") == true || catalogStatus?.contains("kosong") == true ? "Coba lagi katalog watchface" : "Muat katalog watchface")) {
                         Task { await loadCatalog() }
                     }
                     .disabled(catalogLoading)
@@ -523,27 +523,37 @@ struct WatchAppsView: View {
     }
 
     // Katalog conversmod: hanya parameter model yang dikirim.
+    // Server ini sering timeout (terverifikasi 27 Des 2026 dari dua
+    // jaringan); UI harus bilang server tidak menjawab, bukan
+    // menyalahkan format.
     private func loadCatalog() async {
         catalogLoading = true
         defer { catalogLoading = false }
-        let endpoints = [
-            "https://miwatch.conversmod.ru/api/watchface/get_hot_watchface_list?model=M2112W1",
-            "https://miwatch.conversmod.ru/api/watchface/get_watchface_list?model=M2112W1"
-        ]
-        for endpoint in endpoints {
-            guard let url = URL(string: endpoint),
-                  let (data, response) = try? await URLSession.shared.data(from: url),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data)
-            else { continue }
-            let faces = Self.parseCatalog(json)
-            if !faces.isEmpty {
-                catalogFaces = faces
-                catalogStatus = "\(faces.count) watchface dari katalog."
-                return
+        catalogStatus = "Menghubungi server katalog watchface…"
+        var sawResponse = false
+        for model in ["M2112W1", "midr.watch.k62"] {
+            for op in ["get_hot_watchface_list", "get_watchface_list"] {
+                let text = "https://miwatch.conversmod.ru/api/watchface/\(op)?model=\(model)&page=1&language=en&firmware_version=1.4.174"
+                guard let url = URL(string: text) else { continue }
+                var request = URLRequest(url: url, timeoutInterval: 8)
+                request.setValue("S1Nav/0.2", forHTTPHeaderField: "User-Agent")
+                guard let (data, response) = try? await URLSession.shared.data(for: request)
+                else { continue }
+                sawResponse = true
+                guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty,
+                      let json = try? JSONSerialization.jsonObject(with: data)
+                else { continue }
+                let faces = Self.parseCatalog(json)
+                if !faces.isEmpty {
+                    catalogFaces = faces
+                    catalogStatus = "\(faces.count) watchface dari katalog."
+                    return
+                }
             }
         }
-        catalogStatus = "Katalog tidak bisa dimuat / formatnya berubah. Coba lagi nanti, atau install dari file .bin."
+        catalogStatus = sawResponse
+            ? "Server katalog menjawab tapi daftarnya kosong untuk model Watch S1. Tap Coba lagi nanti, atau install dari file .bin."
+            : "Server katalog watchface tidak menjawab (timeout). Ini masalah server komunitasnya, bukan watch kamu. Tap Coba lagi nanti, atau install dari file .bin."
     }
 
     private func downloadAndInstall(_ face: CatalogFace) async {
@@ -592,7 +602,7 @@ struct WatchAppsView: View {
                 return
             }
         }
-        appCatalogStatus = "Katalog aplikasi komunitas tidak menjawab / butuh sesi akun. Pakai katalog bawaan S1 Nav di atas."
+        appCatalogStatus = "Server katalog aplikasi komunitas tidak menjawab (timeout). Pakai katalog bawaan S1 Nav di atas, atau tap muat lagi nanti."
     }
 
     private func downloadAndInstallApp(_ app: CatalogFace) async {
