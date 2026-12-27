@@ -28,24 +28,55 @@ struct NavigationTab: View {
     @State private var mode: TransportMode = .jalanKaki
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var followUser = true
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         NavigationStack {
             List {
                 Section("Peta") {
-                    Map(position: $camera) {
-                        UserAnnotation()
-                        if let destination = nav.destinationCoordinate {
-                            Marker(nav.destinationName ?? "Tujuan", coordinate: destination)
+                    ZStack(alignment: .top) {
+                        Map(position: $camera) {
+                            if let polyline = nav.routePolyline {
+                                MapPolyline(polyline)
+                                    .stroke(.white, lineWidth: 9)
+                                MapPolyline(polyline)
+                                    .stroke(.blue, lineWidth: 5)
+                            }
+                            if let destination = nav.destinationCoordinate {
+                                Marker(nav.destinationName ?? "Tujuan",
+                                       systemImage: "flag.fill", coordinate: destination)
+                                    .tint(.red)
+                            }
+                            if let loc = nav.userLocation, let heading = nav.userHeading {
+                                Annotation("", coordinate: loc) {
+                                    ZStack {
+                                        Circle().fill(.blue.opacity(0.25))
+                                            .frame(width: 44, height: 44)
+                                        Image(systemName: "location.north.fill")
+                                            .font(.system(size: 20, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(7)
+                                            .background(.blue, in: Circle())
+                                            .overlay(Circle().stroke(.white, lineWidth: 2))
+                                            .rotationEffect(.degrees(heading))
+                                    }
+                                }
+                            } else {
+                                UserAnnotation()
+                            }
                         }
-                        if let polyline = nav.routePolyline {
-                            MapPolyline(polyline)
-                                .stroke(.blue, lineWidth: 5)
+                        .mapControls {
+                            MapCompass()
+                            MapScaleView()
+                        }
+                        if let step = nav.currentStep, nav.isNavigating || nav.isSimulating {
+                            turnBanner(step)
+                                .padding(10)
                         }
                     }
-                    .frame(height: 320)
+                    .frame(height: 340)
                     .listRowInsets(EdgeInsets())
-                    HStack {
+                    HStack(spacing: 8) {
                         Label(ble.isAuthenticated ? "Watch terhubung" : "Watch belum terhubung",
                               systemImage: ble.isAuthenticated ? "applewatch.radiowaves.left.and.right" : "applewatch.slash")
                             .font(.caption.bold())
@@ -53,22 +84,90 @@ struct NavigationTab: View {
                             .background(ble.isAuthenticated ? Color.green.opacity(0.25) : Color.gray.opacity(0.25),
                                         in: Capsule())
                         Spacer()
-                    }
-                    HStack {
-                        Button(followUser ? "Mengikuti lokasiku" : "Pusatkan ke lokasiku") {
-                            followUser = true
-                            recenter()
-                        }
-                        Spacer()
                         Text(locationStatus)
                             .font(.caption).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            followUser.toggle()
+                            if followUser { recenter() }
+                        } label: {
+                            Label(followUser ? "Mengikuti" : "Ikuti lokasiku",
+                                  systemImage: followUser ? "location.fill" : "location")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(followUser ? .cyan : .gray)
+                        Button {
+                            followUser = false
+                            fitRoute()
+                        } label: {
+                            Label("Lihat rute", systemImage: "map")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(nav.routePolyline == nil)
+                        Spacer()
+                    }
+                    if !nav.steps.isEmpty {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(nav.destinationName ?? "Tujuan").font(.headline)
+                                Text("Sisa \(formatDistance(nav.remainingDistance)) · ±\(Int(nav.remainingTravelTime / 60)) mnt · tiba \(nav.arrivalTimeText)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if nav.isNavigating {
+                                Button("Berhenti", role: .destructive) { nav.stopNavigation() }
+                                    .buttonStyle(.borderedProminent)
+                            } else {
+                                Button("Mulai") {
+                                    followUser = true
+                                    nav.startNavigation(simulate: false)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
                     }
                 }
                 Section("Tujuan") {
                     HStack {
-                        TextField("Cari tempat / jalan…", text: $nav.searchText)
+                        TextField("Cari tempat / jalan di dekatmu…", text: $nav.searchText)
                             .autocorrectionDisabled()
-                        Button("Cari") { Task { await nav.search() } }
+                            .focused($searchFocused)
+                            .submitLabel(.search)
+                            .onSubmit { Task { await nav.search() } }
+                            .onChange(of: nav.searchText) { _, _ in
+                                if searchFocused { nav.updateSearchSuggestions() }
+                            }
+                        if nav.isSearching {
+                            ProgressView()
+                        } else {
+                            Button("Cari") { Task { await nav.search() } }
+                                .disabled(nav.searchText.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                    }
+                    if searchFocused {
+                        ForEach(Array(nav.searchSuggestions.enumerated()), id: \.offset) { _, suggestion in
+                            Button {
+                                searchFocused = false
+                                let query = suggestion.subtitle.isEmpty
+                                    ? suggestion.title
+                                    : "\(suggestion.title) \(suggestion.subtitle)"
+                                Task { await nav.search(queryOverride: query) }
+                            } label: {
+                                HStack {
+                                    Image(systemName: "magnifyingglass")
+                                        .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading) {
+                                        Text(suggestion.title).foregroundStyle(.primary)
+                                        if !suggestion.subtitle.isEmpty {
+                                            Text(suggestion.subtitle)
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     Picker("Mode", selection: $mode) {
                         ForEach(TransportMode.allCases) { m in Text(m.rawValue).tag(m) }
@@ -76,18 +175,41 @@ struct NavigationTab: View {
                     .pickerStyle(.segmented)
                     ForEach(nav.searchResults, id: \.self) { item in
                         Button {
-                            Task { await nav.calculateRoute(to: item, mode: mode) }
+                            searchFocused = false
+                            Task {
+                                await nav.calculateRoute(to: item, mode: mode)
+                                if nav.routePolyline != nil {
+                                    followUser = false
+                                    fitRoute()
+                                }
+                            }
                         } label: {
-                            VStack(alignment: .leading) {
-                                Text(item.name ?? "Tanpa nama").foregroundStyle(.primary)
-                                if let addr = item.placemark.title {
-                                    Text(addr).font(.caption).foregroundStyle(.secondary)
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "mappin.circle.fill")
+                                    .foregroundStyle(.red).font(.title3)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name ?? "Tanpa nama")
+                                        .foregroundStyle(.primary).font(.headline)
+                                    if let addr = item.placemark.title {
+                                        Text(addr).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    HStack(spacing: 6) {
+                                        if let distance = nav.distanceToUser(item) {
+                                            Text(formatDistance(distance))
+                                                .font(.caption.bold())
+                                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                                .background(distanceColor(distance).opacity(0.25), in: Capsule())
+                                                .foregroundStyle(distanceColor(distance))
+                                            if distance > 100_000 {
+                                                Text("jauh — cek kota").font(.caption.bold()).foregroundStyle(.red)
+                                            }
+                                        }
+                                        if let city = nav.cityName(item) {
+                                            Text(city).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
                                 }
-                                if let distance = nav.distanceToUser(item) {
-                                    Text("\(formatDistance(distance)) dari lokasimu")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(distance > 100_000 ? .red : .secondary)
-                                }
+                                Spacer()
                             }
                         }
                     }
@@ -95,21 +217,12 @@ struct NavigationTab: View {
 
                 if let step = nav.currentStep {
                     Section("Belokan berikutnya") {
-                        HStack(spacing: 16) {
-                            Image(systemName: step.arrowSymbol)
-                                .font(.system(size: 44))
-                                .foregroundStyle(.blue)
-                            VStack(alignment: .leading) {
-                                Text(formatDistance(step.distanceMeters))
-                                    .font(.title2.bold())
-                                Text(step.instruction)
-                            }
-                        }
+                        turnBanner(step)
                         if let next = nav.nextStep {
-                            Text("Lalu: \(next.arrowEmoji) \(formatDistance(next.distanceMeters)) — \(next.instruction)")
+                            Text("Lalu: \(next.watchLabel) \(formatDistance(next.distanceMeters)) — \(next.instruction)")
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
-                        Text("Sisa \(formatDistance(nav.remainingDistance)) ke \(nav.destinationName ?? "tujuan")")
+                        Text("Sisa \(formatDistance(nav.remainingDistance)) · ±\(Int(nav.remainingTravelTime / 60)) menit · tiba \(nav.arrivalTimeText) ke \(nav.destinationName ?? "tujuan")")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -126,19 +239,25 @@ struct NavigationTab: View {
                 if !nav.steps.isEmpty {
                     Section {
                         if nav.isNavigating {
-                            Button("Berhenti", role: .destructive) { nav.stopNavigation() }
+                            Button("Berhenti navigasi", role: .destructive) { nav.stopNavigation() }
                             if nav.isSimulating {
                                 Button("Maju satu langkah") { nav.advanceStep() }
                             }
                         } else {
-                            Button("Mulai navigasi") { nav.startNavigation(simulate: false) }
+                            Button("Mulai navigasi") {
+                                followUser = true
+                                nav.startNavigation(simulate: false)
+                            }
                             Button("Mulai simulasi (tes di tempat)") { nav.startNavigation(simulate: true) }
                         }
+                        Button("Hapus rute", role: .destructive) { nav.clearRoute() }
                     }
                     Section("Semua langkah") {
                         ForEach(Array(nav.steps.enumerated()), id: \.offset) { idx, step in
                             HStack {
-                                Text(step.arrowEmoji)
+                                Image(systemName: step.arrowSymbol)
+                                    .foregroundStyle(idx == nav.currentStepIndex ? .cyan : .secondary)
+                                    .frame(width: 28)
                                 VStack(alignment: .leading) {
                                     Text(step.instruction)
                                         .fontWeight(idx == nav.currentStepIndex ? .bold : .regular)
@@ -169,6 +288,34 @@ struct NavigationTab: View {
         }
     }
 
+    private func turnBanner(_ step: NavStep) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: step.arrowSymbol)
+                .font(.system(size: 38, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 58, height: 58)
+                .background(.blue, in: RoundedRectangle(cornerRadius: 14))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(formatDistance(nav.distanceToManeuver ?? step.distanceMeters))
+                    .font(.title2.bold())
+                Text(step.instruction).font(.subheadline)
+                Text(step.watchLabel).font(.caption.bold()).foregroundStyle(.cyan)
+            }
+            Spacer()
+        }
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func distanceColor(_ distance: Double) -> Color {
+        switch distance {
+        case ..<10000: return .green
+        case ..<30000: return .cyan
+        case ..<100000: return .orange
+        default: return .red
+        }
+    }
+
     private var locationStatus: String {
         if !nav.locationAuthorized { return "Izin lokasi belum aktif" }
         if nav.userLocation == nil { return "Mencari lokasimu…" }
@@ -185,12 +332,26 @@ struct NavigationTab: View {
     private func recenter() {
         if let loc = nav.userLocation {
             camera = .region(MKCoordinateRegion(
-                center: loc, latitudinalMeters: 1200, longitudinalMeters: 1200))
+                center: loc, latitudinalMeters: nav.isNavigating ? 700 : 1200,
+                longitudinalMeters: nav.isNavigating ? 700 : 1200))
         } else {
             camera = .userLocation(fallback: .automatic)
         }
     }
+
+    private func fitRoute() {
+        guard let polyline = nav.routePolyline else { recenter(); return }
+        var rect = polyline.boundingMapRect
+        if let loc = nav.userLocation {
+            let point = MKMapPoint(loc)
+            rect = rect.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
+        }
+        let padded = rect.insetBy(dx: -rect.width * 0.18 - 200,
+                                  dy: -rect.height * 0.18 - 200)
+        camera = .rect(padded)
+    }
 }
+
 
 // MARK: - Tab BLE langsung (tahap 2)
 
@@ -397,7 +558,7 @@ struct WatchAppsView: View {
                     }
                 }
                 Section("Eksperimen install app (parkir)") {
-                    Text("Install app ke watch lagi diparkir — fokus 0.2.32: notifikasi navigasi + musik. Tombol di bawah cuma eksperimen lama, tidak usah dipakai.")
+                    Text("Install app ke watch lagi diparkir — fokus 0.2.33: notifikasi navigasi + musik. Tombol di bawah cuma eksperimen lama, tidak usah dipakai.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Install Maps ke Watch S1 (parkir)", systemImage: "map.fill") {
                         ble.installBundledApp(resource: "S1NavMaps.rpk.b64", displayName: "S1 Nav Maps")

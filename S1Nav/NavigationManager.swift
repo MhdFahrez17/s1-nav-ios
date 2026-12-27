@@ -9,6 +9,8 @@ import Combine
 final class NavigationManager: NSObject, ObservableObject {
     @Published var searchText = ""
     @Published var searchResults: [MKMapItem] = []
+    @Published var searchSuggestions: [MKLocalSearchCompletion] = []
+    @Published var isSearching = false
     @Published var destinationName: String?
     @Published var steps: [NavStep] = []
     @Published var currentStepIndex = 0
@@ -47,6 +49,7 @@ final class NavigationManager: NSObject, ObservableObject {
     weak var ble: BLEManager?
 
     private let locationManager = CLLocationManager()
+    private let searchCompleter = MKLocalSearchCompleter()
     private var route: MKRoute?
     private var simulationTimer: Timer?
     private var pendingFarDestination: String?
@@ -67,6 +70,8 @@ final class NavigationManager: NSObject, ObservableObject {
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+        searchCompleter.delegate = self
+        searchCompleter.resultTypes = [.pointOfInterest, .address]
     }
 
     var currentStep: NavStep? {
@@ -77,6 +82,24 @@ final class NavigationManager: NSObject, ObservableObject {
     }
     var remainingDistance: Double {
         steps.dropFirst(currentStepIndex).reduce(0) { $0 + $1.distanceMeters }
+    }
+    /// ETA tersisa sebanding sisa jarak (perkiraan, bukan lalu lintas live).
+    var remainingTravelTime: TimeInterval {
+        guard totalDistance > 0 else { return expectedTravelTime }
+        return expectedTravelTime * min(1, remainingDistance / totalDistance)
+    }
+    var arrivalTimeText: String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "id_ID")
+        f.dateFormat = "HH.mm"
+        return f.string(from: Date().addingTimeInterval(remainingTravelTime))
+    }
+    func clearRoute() {
+        stopNavigation()
+        steps = []; stepEndCoordinates = []; route = nil; routePolyline = nil
+        destinationName = nil; destinationCoordinate = nil
+        totalDistance = 0; expectedTravelTime = 0; currentStepIndex = 0
+        distanceToManeuver = nil; lastNotificationTitle = nil
+        statusMessage = "Rute dihapus. Cari tujuan baru bro."
     }
 
     // MARK: - Pencarian tujuan
@@ -95,6 +118,30 @@ final class NavigationManager: NSObject, ObservableObject {
         if CLLocationManager.headingAvailable() {
             locationManager.startUpdatingHeading()
         }
+        updateCompleterRegion()
+    }
+
+    private func updateCompleterRegion() {
+        if let loc = userLocation {
+            // Region sempit: saran nama tempat generik (mis. "Podomoro",
+            // "Alfamart") dibias ke kota pengguna, bukan kota lain.
+            searchCompleter.region = MKCoordinateRegion(
+                center: loc, latitudinalMeters: 15000, longitudinalMeters: 15000)
+        }
+    }
+
+    /// Saran saat mengetik, terbias region lokasi sekarang.
+    func updateSearchSuggestions() {
+        let q = searchText.trimmingCharacters(in: .whitespaces)
+        startLocationUpdates()
+        updateCompleterRegion()
+        if q.count < 2 { searchSuggestions = []; return }
+        searchCompleter.queryFragment = q
+    }
+
+    func cityName(_ item: MKMapItem) -> String? {
+        item.placemark.locality ?? item.placemark.subAdministrativeArea
+            ?? item.placemark.administrativeArea
     }
 
     func distanceToUser(_ item: MKMapItem) -> Double? {
@@ -105,31 +152,92 @@ final class NavigationManager: NSObject, ObservableObject {
         return here.distance(from: there)
     }
 
-    func search() async {
-        let query = searchText.trimmingCharacters(in: .whitespaces)
+    func search(queryOverride: String? = nil) async {
+        let query = (queryOverride ?? searchText).trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return }
+        if queryOverride != nil { searchText = query }
+        searchSuggestions = []
+        isSearching = true
+        defer { isSearching = false }
         startLocationUpdates()
+        // Tunggu lokasi sebentar: tanpa lokasi, MapKit bebas memilih
+        // kota mana pun — penyebab utama hasil "kejauhan".
+        for _ in 0..<15 where userLocation == nil && locationAuthorized {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        updateCompleterRegion()
+        do {
+            // Pass 1 region sempit 15 km. Kalau kosong/semua jauh,
+            // pass 2 melebar 80 km (tujuan antar-kota tetap ketemu).
+            var items = try await localSearch(query: query, radiusMeters: 15000)
+            let nearEnough = items.contains { (distanceToUser($0) ?? .infinity) <= 30000 }
+            if items.isEmpty || (userLocation != nil && !nearEnough) {
+                let wider = try await localSearch(query: query, radiusMeters: 80000)
+                var seen = Set(items.map { "\($0.name ?? "")|\($0.placemark.coordinate.latitude),\($0.placemark.coordinate.longitude)" })
+                for item in wider {
+                    let key = "\(item.name ?? "")|\(item.placemark.coordinate.latitude),\(item.placemark.coordinate.longitude)"
+                    if seen.insert(key).inserted { items.append(item) }
+                }
+            }
+            searchResults = ranked(items, query: query)
+            if searchResults.isEmpty {
+                statusMessage = "Tidak ketemu di sekitar kamu. Coba tambah nama kota, mis. 'Podomoro Bandung'."
+            } else if userLocation == nil {
+                statusMessage = "Lokasi belum ketemu, hasil belum tentu dekat. Nyalakan izin lokasi, lalu cari lagi."
+            } else {
+                statusMessage = "Hasil terdekat di atas. Cek jarak + kotanya sebelum tap."
+            }
+        } catch {
+            statusMessage = "Pencarian gagal: \(error.localizedDescription)"
+        }
+    }
+
+    private func localSearch(query: String, radiusMeters: Double) async throws -> [MKMapItem] {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
         request.resultTypes = [.pointOfInterest, .address]
         if let loc = userLocation {
             request.region = MKCoordinateRegion(center: loc,
-                latitudinalMeters: 20000, longitudinalMeters: 20000)
+                latitudinalMeters: radiusMeters, longitudinalMeters: radiusMeters)
         }
-        do {
-            let response = try await MKLocalSearch(request: request).start()
-            var items = response.mapItems
-            if userLocation != nil {
-                items.sort { (distanceToUser($0) ?? .greatestFiniteMagnitude)
-                    < (distanceToUser($1) ?? .greatestFiniteMagnitude) }
+        return try await MKLocalSearch(request: request).start().mapItems
+    }
+
+    /// Urutkan: bucket jarak dulu (dekat menang), nama persis menang
+    /// di bucket yang sama. Buang hasil sangat jauh kalau ada yang
+    /// dekat, kecuali namanya persis sama dengan yang dicari.
+    private func ranked(_ items: [MKMapItem], query: String) -> [MKMapItem] {
+        let q = query.lowercased()
+        func exact(_ item: MKMapItem) -> Bool {
+            (item.name ?? "").lowercased() == q
+        }
+        func bucket(_ d: Double) -> Int {
+            switch d {
+            case ..<2000: return 0
+            case ..<10000: return 1
+            case ..<30000: return 2
+            case ..<100000: return 3
+            default: return 4
             }
-            searchResults = Array(items.prefix(10))
-            statusMessage = searchResults.isEmpty
-                ? "Tidak ketemu di sekitar kamu. Coba tambah nama kota, mis. 'Podomoro Bandung'."
-                : "Pilih tujuan dari daftar di bawah (terdekat di atas). Cek kota + jaraknya sebelum tap."
-        } catch {
-            statusMessage = "Pencarian gagal: \(error.localizedDescription)"
         }
+        var pool = items
+        if userLocation != nil {
+            let hasNear = pool.contains { (distanceToUser($0) ?? .infinity) <= 30000 }
+            let hasMid = pool.contains { (distanceToUser($0) ?? .infinity) <= 100000 }
+            if hasNear {
+                pool = pool.filter { exact($0) || (distanceToUser($0) ?? .infinity) <= 100000 }
+            } else if hasMid {
+                pool = pool.filter { exact($0) || (distanceToUser($0) ?? .infinity) <= 300000 }
+            }
+            pool.sort {
+                let da = distanceToUser($0) ?? .infinity
+                let db = distanceToUser($1) ?? .infinity
+                if bucket(da) != bucket(db) { return bucket(da) < bucket(db) }
+                if exact($0) != exact($1) { return exact($0) }
+                return da < db
+            }
+        }
+        return Array(pool.prefix(10))
     }
 
     // MARK: - Rute
@@ -392,6 +500,7 @@ extension NavigationManager: CLLocationManagerDelegate {
         guard let loc = locations.last else { return }
         Task { @MainActor in
             self.userLocation = loc.coordinate
+            self.updateCompleterRegion()
             self.locationAccuracy = loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil
             // Jarak tersisa menuju akhir langkah saat ini = hitung
             // mundur ke manuver berikutnya. Umpankan ke kebijakan
@@ -428,5 +537,16 @@ extension NavigationManager: CLLocationManagerDelegate {
                 self.statusMessage = "Izin lokasi ditolak. Aktifkan di Pengaturan iPhone > S1 Nav > Lokasi."
             }
         }
+    }
+}
+
+extension NavigationManager: MKLocalSearchCompleterDelegate {
+    nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
+        let results = Array(completer.results.prefix(6))
+        Task { @MainActor in self.searchSuggestions = results }
+    }
+    nonisolated func completer(_ completer: MKLocalSearchCompleter,
+                               didFailWithError error: Error) {
+        Task { @MainActor in self.searchSuggestions = [] }
     }
 }
