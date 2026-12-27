@@ -316,7 +316,10 @@ enum XiaomiAuth {
 
     /// Command{type 2, subtype 18, system(4).findDevice(5)}: 0 mulai getar,
     /// 1 berhenti. Di S1 Active perintah ini di-ACK tapi watch tidak bergetar;
-    /// notifikasi di atas yang dipakai untuk getar belokan.
+    /// di S1 reguler (fw 1.4.174) belum teruji dan BLEManager belum punya
+    /// sender publik untuknya (findWatch() di sana adalah scan, bukan ini).
+    /// Getar belokan yang terbukti = notifikasi Command 7/0 di atas;
+    /// bucket <=50 m mengandalkan itu sebagai pulse sekali per bucket.
     static func findCommand(start: Bool) -> Data {
         var system = PBWriter()
         system.varint(5, start ? 0 : 1)

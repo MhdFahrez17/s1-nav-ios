@@ -114,6 +114,15 @@ struct NavigationTab: View {
                     }
                 }
 
+                Section("Notif panah ke watch") {
+                    Button(nav.isApproachTestRunning ? "Batalkan tes pendekatan" : "⬅️⬅️ Tes pendekatan notif 300→20 m") {
+                        nav.runApproachTest()
+                    }
+                    if let title = nav.lastNotificationTitle {
+                        Text("Notif terakhir: \(title)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
                 if !nav.steps.isEmpty {
                     Section {
                         if nav.isNavigating {
@@ -377,6 +386,12 @@ struct WatchAppsView: View {
                     if let status = ble.installStatus {
                         Text(status).font(.footnote)
                     }
+                    if let diag = ble.musicDiagStatus {
+                        Text(diag)
+                            .font(.footnote.monospaced().bold())
+                            .foregroundStyle(.yellow)
+                            .textSelection(.enabled)
+                    }
                     if let progress = ble.installProgress {
                         ProgressView(value: progress)
                     }
@@ -402,8 +417,19 @@ struct WatchAppsView: View {
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 Section("Musik ke watch") {
-                    Text("Upload MP3/WAV langsung ke watch (protokol stock: metadata 18/11 + Mass type 52). Belum terverifikasi di S1 reguler — kalau gagal, screenshot log-nya. Cek dukungan dulu juga bisa.")
+                    Text("Upload MP3/WAV langsung ke watch (protokol stock: auto-probe 18/3+18/10, metadata 18/11 + Mass type 52). Kalau gagal, screenshot baris DIAG MUSIK kuning di Status atas — itu cukup.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    if let diag = ble.musicDiagStatus {
+                        Text(diag)
+                            .font(.footnote.monospaced().bold())
+                            .foregroundStyle(.yellow)
+                            .textSelection(.enabled)
+                    }
+                    Button("Upload suara ikan tes (bawaan app, 12 KB)", systemImage: "fish.fill") {
+                        ble.uploadBundledTestMusic()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Button("Pilih file musik dari Files… (MP3/WAV)", systemImage: "music.note") { showMusicPicker = true }
                     if let musicFileName {
                         let ext = (musicFileName as NSString).pathExtension.lowercased()

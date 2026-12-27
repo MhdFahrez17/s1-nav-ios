@@ -23,6 +23,13 @@ final class NavigationManager: NSObject, ObservableObject {
     @Published var locationAuthorized = false
     @Published var destinationCoordinate: CLLocationCoordinate2D?
     @Published var routePolyline: MKPolyline?
+    /// Jarak tersisa (meter) menuju manuver berikutnya, dari GPS
+    /// atau tes pendekatan. Nil kalau belum ada data.
+    @Published var distanceToManeuver: Double?
+    /// Judul notifikasi navigasi terakhir yang terkirim (buat UI/log).
+    @Published var lastNotificationTitle: String?
+    /// True selama tes pendekatan 300→20 m berjalan (label tombol UI).
+    @Published var isApproachTestRunning = false
 
     // Pengaturan tampilan (tersimpan otomatis)
     @Published var screenStyle: ScreenStyle {
@@ -42,8 +49,14 @@ final class NavigationManager: NSObject, ObservableObject {
     private let locationManager = CLLocationManager()
     private var route: MKRoute?
     private var simulationTimer: Timer?
-    private var lastSentStepIndex = -1
     private var pendingFarDestination: String?
+    /// Titik akhir tiap langkah (sejajar indeks dengan `steps` yang
+    /// sudah disaring) — acuan hitung jarak tersisa + maju langkah.
+    private var stepEndCoordinates: [CLLocationCoordinate2D] = []
+    /// Anti-spam bucket jarak notifikasi (lihat NavNotificationPolicy).
+    private var navPolicy = NavNotificationPolicy()
+    private var approachTestTask: Task<Void, Never>?
+    private var approachTestGeneration = 0
 
     override init() {
         let defaults = UserDefaults.standard
@@ -156,13 +169,20 @@ final class NavigationManager: NSObject, ObservableObject {
             totalDistance = route.distance
             expectedTravelTime = route.expectedTravelTime
             // Langkah pertama MKDirections biasanya kosong ("mulai"), saring.
-            steps = route.steps
-                .filter { !$0.instructions.isEmpty }
-                .map { NavStep(instruction: $0.instructions,
-                               distanceMeters: $0.distance,
-                               notice: $0.notice) }
+            // steps + titik akhir dibangun dari daftar saringan yang sama
+            // supaya indeksnya sejajar (dulu GPS memakai route.steps
+            // mentah, indeksnya bisa geser dari steps).
+            let routeSteps = route.steps.filter { !$0.instructions.isEmpty }
+            steps = routeSteps.map { NavStep(instruction: $0.instructions,
+                                             distanceMeters: $0.distance,
+                                             notice: $0.notice) }
+            stepEndCoordinates = routeSteps.map { step in
+                guard step.polyline.pointCount > 0 else { return step.polyline.coordinate }
+                return step.polyline.points()[step.polyline.pointCount - 1].coordinate
+            }
             currentStepIndex = 0
-            lastSentStepIndex = -1
+            navPolicy.reset()
+            distanceToManeuver = nil
             statusMessage = "Rute siap: \(formatDistance(totalDistance)), " +
                 "\(Int(expectedTravelTime / 60)) menit, \(steps.count) langkah."
         } catch {
@@ -180,7 +200,7 @@ final class NavigationManager: NSObject, ObservableObject {
         isNavigating = true
         isSimulating = simulate
         currentStepIndex = 0
-        lastSentStepIndex = -1
+        navPolicy.reset()
         sendCurrentStepIfNeeded(force: true)
         if simulate {
             statusMessage = "Simulasi jalan: langkah maju tiap 6 detik."
@@ -200,36 +220,169 @@ final class NavigationManager: NSObject, ObservableObject {
         isSimulating = false
         simulationTimer?.invalidate()
         simulationTimer = nil
+        navPolicy.reset()
+        distanceToManeuver = nil
         statusMessage = "Navigasi berhenti."
     }
 
     func advanceStep() {
+        guard !steps.isEmpty else { return }
         guard currentStepIndex < steps.count - 1 else {
-            statusMessage = "Sampai tujuan 🏁"
+            // Notifikasi tiba sekali, lalu berhenti.
+            let arrive = NavStep(
+                instruction: "Tiba di \(destinationName ?? "tujuan")",
+                distanceMeters: 0, notice: nil)
+            deliver(step: arrive, distanceMeters: 0, following: nil,
+                    urgent: true, remainingOverride: 0)
             stopNavigation()
+            statusMessage = "Sampai tujuan 🏁"
             return
         }
         currentStepIndex += 1
         sendCurrentStepIfNeeded()
     }
 
-    /// Kirim langkah saat ini ke watch lewat notifikasi (jalur tahap 1),
-    /// kecuali pengguna mematikan notifikasi di Pengaturan.
-    func sendCurrentStepIfNeeded(force: Bool = false) {
-        guard let step = currentStep else { return }
-        guard force || currentStepIndex != lastSentStepIndex else { return }
-        lastSentStepIndex = currentStepIndex
+    /// Manuver yang sedang didekati + jarak menuju manuver itu.
+    /// Semantik MKDirections: instruksi langkah i adalah manuver di
+    /// AWAL langkah i, jadi selama menempuh langkah i manuver
+    /// berikutnya adalah instruksi langkah i+1 dengan hitung mundur
+    /// = sisa langkah i. Langkah terakhir: manuvernya sendiri.
+    private func upcomingManeuver(distanceOverride: Double?)
+        -> (step: NavStep, distance: Double, following: NavStep?)? {
+        guard let current = currentStep else { return nil }
+        let distance = distanceOverride ?? current.distanceMeters
+        if let next = nextStep {
+            let following = steps.indices.contains(currentStepIndex + 2)
+                ? steps[currentStepIndex + 2] : nil
+            return (next, distance, following)
+        }
+        return (current, distance, nil)
+    }
+
+    /// Kirim notifikasi manuver berikutnya kalau kebijakan bucket
+    /// mengizinkan (manuver baru / masuk bucket lebih dekat).
+    /// `force` = reset kebijakan dulu (awal navigasi).
+    func sendCurrentStepIfNeeded(force: Bool = false, distanceOverride: Double? = nil) {
+        guard let upcoming = upcomingManeuver(distanceOverride: distanceOverride)
+        else { return }
+        if force { navPolicy.reset() }
+        switch navPolicy.decide(stepKey: upcoming.step.id.uuidString,
+                                distanceMeters: upcoming.distance) {
+        case .skip:
+            return
+        case .send(_, let urgent):
+            deliver(step: upcoming.step, distanceMeters: upcoming.distance,
+                    following: upcoming.following, urgent: urgent)
+        }
+    }
+
+    /// Umpan jarak tersisa menuju manuver berikutnya (dari GPS).
+    /// Hanya bucket yang lebih dekat yang memicu notifikasi baru;
+    /// bucket sama = diam (anti-spam).
+    func updateDistanceToManeuver(_ meters: Double) {
+        distanceToManeuver = meters
+        guard isNavigating, !isSimulating else { return }
+        sendCurrentStepIfNeeded(distanceOverride: meters)
+    }
+
+    /// Format + kirim satu notifikasi manuver: BLE langsung kalau
+    /// sudah auth, kalau tidak fallback notifikasi lokal iPhone.
+    /// Bucket urgent (<=50 m): notifikasi yang masuk itu sendiri
+    /// getar pulse-nya di watch (Command 7/0 terbukti). Pulse
+    /// tambahan via find-device (2/18) belum ada sender-nya di
+    /// BLEManager dan belum terbukti bergetar di S1 reguler —
+    /// kalau mau dicoba, tambah method publik di BLEManager yang
+    /// mengirim XiaomiAuth.findCommand(start: true) lalu
+    /// (start: false) ~1 detik kemudian, panggil di sini saat
+    /// `urgent && vibrateBeforeTurn`.
+    private func deliver(step: NavStep, distanceMeters: Double,
+                         following: NavStep?, urgent: Bool,
+                         remainingOverride: Double? = nil) {
         guard !muteNotifications else { return }
-        let formatted = NotificationSender.formatted(step: step, nextStep: nextStep,
-                                                     style: screenStyle,
-                                                     remainingMeters: remainingDistance)
+        let formatted = NotificationSender.formatted(
+            step: step, distanceMeters: distanceMeters, nextStep: following,
+            style: screenStyle,
+            remainingMeters: remainingOverride ?? remainingDistance,
+            urgent: urgent)
+        lastNotificationTitle = formatted.title
         if ble?.sendTurnNotification(title: formatted.title, body: formatted.body) == true {
-            statusMessage = "Belokan terkirim ke watch via BLE langsung."
+            statusMessage = urgent
+                ? "⚠️ \(formatted.title) — sebentar lagi, watch harus getar."
+                : "Belokan terkirim ke watch via BLE langsung: \(formatted.title)"
             return
         }
-        NotificationSender.send(step: step, nextStep: nextStep, style: screenStyle,
-                                remainingMeters: remainingDistance,
-                                vibrate: vibrateBeforeTurn)
+        NotificationSender.sendRaw(title: formatted.title, body: formatted.body,
+                                   vibrate: vibrateBeforeTurn)
+        statusMessage = "Notifikasi lokal terkirim: \(formatted.title) (BLE belum auth)."
+    }
+
+    // MARK: - Tes pendekatan (simulasi hitung mundur ke belokan)
+
+    /// Tes ala BandNav tanpa jalan beneran: satu belokan kiri
+    /// didekati 300→200→100→50→20 m, jeda 4 detik, lewat jalur
+    /// kirim yang sama dengan navigasi asli (BLE / fallback lokal)
+    /// dan kebijakan bucket yang sama. Di tengah ada umpan 90 m
+    /// (bucket 100 yang sama) yang harus DITOLAK dedup — status
+    /// menunjukkannya. Panggil lagi saat berjalan = batalkan.
+    /// API untuk UI: `nav.runApproachTest()` +
+    /// `nav.isApproachTestRunning` untuk label tombol.
+    func runApproachTest() {
+        if isApproachTestRunning {
+            cancelApproachTest()
+            return
+        }
+        guard !isNavigating else {
+            statusMessage = "Berhentikan navigasi dulu sebelum tes pendekatan."
+            return
+        }
+        guard !muteNotifications else {
+            statusMessage = "Notifikasi lagi dimatikan di Pengaturan, tes pendekatan tidak akan terkirim."
+            return
+        }
+        let maneuver = NavStep(instruction: "Belok kiri ke Jl. Braga",
+                               distanceMeters: 300, notice: nil)
+        let following = NavStep(instruction: "Belok kanan ke Jl. Asia Afrika",
+                                distanceMeters: 350, notice: nil)
+        isApproachTestRunning = true
+        approachTestGeneration += 1
+        let generation = approachTestGeneration
+        approachTestTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var policy = NavNotificationPolicy()
+            // (jarak, jeda sebelum umpan ini)
+            let feeds: [(Double, TimeInterval)] = [
+                (300, 0), (200, 4), (100, 4), (90, 1), (50, 3), (20, 4),
+            ]
+            for (distance, delay) in feeds {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
+                if Task.isCancelled { break }
+                self.distanceToManeuver = distance
+                switch policy.decide(stepKey: maneuver.id.uuidString,
+                                     distanceMeters: distance) {
+                case .send(_, let urgent):
+                    self.deliver(step: maneuver, distanceMeters: distance,
+                                 following: following, urgent: urgent,
+                                 remainingOverride: distance + following.distanceMeters)
+                case .skip(let reason):
+                    self.statusMessage = "Tes pendekatan: \(Int(distance)) m dilewati dedup (\(reason))."
+                }
+            }
+            // Jangan timpa state tes yang lebih baru (batal lalu mulai lagi).
+            guard generation == self.approachTestGeneration else { return }
+            self.isApproachTestRunning = false
+            if !Task.isCancelled {
+                self.statusMessage = "Tes pendekatan selesai: 300→200→100→50→20 m, 90 m tertahan dedup."
+            }
+        }
+    }
+
+    func cancelApproachTest() {
+        approachTestTask?.cancel()
+        approachTestTask = nil
+        isApproachTestRunning = false
+        statusMessage = "Tes pendekatan dibatalkan."
     }
 }
 
@@ -240,15 +393,22 @@ extension NavigationManager: CLLocationManagerDelegate {
         Task { @MainActor in
             self.userLocation = loc.coordinate
             self.locationAccuracy = loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil
-            // Kemajuan kasar: kalau sudah dekat titik akhir langkah saat ini
-            // (polyline langkah), maju ke langkah berikutnya.
+            // Jarak tersisa menuju akhir langkah saat ini = hitung
+            // mundur ke manuver berikutnya. Umpankan ke kebijakan
+            // bucket (notifikasi hanya saat bucket mengecil), dan
+            // maju langkah kalau sudah dekat titik akhirnya.
             guard self.isNavigating, !self.isSimulating,
-                  let route = self.route,
-                  self.currentStepIndex < route.steps.count else { return }
-            let stepEnd = route.steps[self.currentStepIndex].polyline.coordinate
+                  self.stepEndCoordinates.indices.contains(self.currentStepIndex)
+            else { return }
+            let stepEnd = self.stepEndCoordinates[self.currentStepIndex]
             let endLoc = CLLocation(latitude: stepEnd.latitude, longitude: stepEnd.longitude)
-            if loc.distance(from: endLoc) < 30 {
+            let remaining = loc.distance(from: endLoc)
+            if remaining < 30 {
                 self.advanceStep()
+            } else if loc.horizontalAccuracy >= 0, loc.horizontalAccuracy <= 65 {
+                // Akurasi jelek = jarak loncat-loncat; jangan umpankan
+                // ke bucket supaya tidak kirim bucket yang salah.
+                self.updateDistanceToManeuver(remaining)
             }
         }
     }

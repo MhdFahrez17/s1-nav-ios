@@ -69,6 +69,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var watchApps: [WatchApp] = []
     @Published var installProgress: Double?
     @Published var installStatus: String?
+    /// Baris diag musik selalu tampil di tab Aplikasi: kode balasan
+    /// watch terakhir (18/3, 18/10, 18/11, 22/0, 18/12) supaya
+    /// screenshot saja cukup untuk diagnosis, tanpa log.
+    @Published var musicDiagStatus: String?
     @Published var isInstallingApp = false
     /// EKSPERIMEN gate install: kalau true, auth confirm Connect+Tes
     /// berikutnya memperkenalkan diri sebagai Android (device_type=0)
@@ -147,6 +151,12 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     // dengan id tak terduga; semua command dalam jendela ini di-log diag.
     private var postUploadListenUntil = Date.distantPast
     private var pendingResultPackage: String?
+    // Diag musik (bleQueue): potongan status per tahap.
+    private var musicDiagProbe = "18/3 —, 18/10 —"
+    private var musicDiagPrepare = "18/11 —"
+    private var musicDiagAck = "22/0 —"
+    private var musicDiagResult = "18/12 —"
+    private var musicUploadToken = 0
     private var lastTurnKey = ""
     private var lastTurnAt = Date.distantPast
     // Auto-refresh sesi basi sebelum install (Fahrez kena prepare
@@ -323,8 +333,11 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// Upload musik MP3/WAV ke watch: 18/11 metadata -> 22/0 type 52
-    /// -> Mass 0055 -> hasil 18/12. Tipe 52 terbukti dari dex stock.
+    /// Upload musik MP3/WAV ke watch. Urutan stock: halaman push
+    /// loadConfig 18/3 dulu (mask format), daftar 18/10, baru
+    /// metadata 18/11 -> 22/0 type 52 -> Mass 0055 -> hasil 18/12.
+    /// Auto-probe di sini supaya Fahrez tidak perlu menekan cek
+    /// dukungan terpisah dan diag selalu terisi.
     func uploadMusic(data: Data, fileName: String, durationSec: Int) {
         bleQueue.async { [weak self] in
             guard let self else { return }
@@ -335,18 +348,58 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.enableUploadChannel()
             guard self.channels[Self.v1Upload] != nil else {
                 self.publishInstallStatus("Channel upload 0055 tidak tersedia."); return }
+            // Stock mengirim MediaStore title, bukan nama file:
+            // buang ekstensi (.mp3/.wav) dari name metadata.
+            let title = (fileName as NSString).deletingPathExtension
             self.installPackage = nil
             self.installFileName = fileName
             self.installFileData = data
             self.installFileType = 52
             self.expectedSliceLength = nil
             self.installStage = .waitMusicPrepare
+            self.musicUploadToken += 1
+            let token = self.musicUploadToken
+            self.musicDiagProbe = "18/3 …, 18/10 …"
+            self.musicDiagPrepare = "18/11 …"
+            self.musicDiagAck = "22/0 —"
+            self.musicDiagResult = "18/12 —"
+            self.publishMusicDiag()
             self.publishInstalling(true); self.publishInstallProgress(0)
-            self.publishInstallStatus("Menyiapkan upload musik \(fileName) (\(data.count / 1024) KB)…")
-            let md5 = Data(Insecure.MD5.hash(data: data))
-            self.log("→ Musik prepare 18/11: \(fileName), \(data.count) byte, durasi \(durationSec)s")
-            self.sendCommand(RPKCommands.musicPrepare(md5: md5, name: fileName, size: data.count, durationSec: durationSec))
-            self.armInstallTimeout(seconds: 30, message: "Watch tidak menjawab prepare musik (18/11). Mungkin S1 reguler tidak mendukung simpan musik, atau sesi basi — Lepas channel, Connect + Tes, coba lagi. Screenshot log kirim ke Ben.")
+            self.publishInstallStatus("Cek dukungan musik (18/3 + 18/10), lalu upload \(fileName) (\(data.count / 1024) KB)…")
+            self.log("→ Auto-probe musik 18/3 + 18/10 sebelum upload \(fileName)…")
+            self.sendCommand(RPKCommands.musicConfig())
+            self.bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.musicUploadToken == token,
+                      self.installStage == .waitMusicPrepare else { return }
+                self.sendCommand(RPKCommands.musicList())
+            }
+            self.bleQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.musicUploadToken == token,
+                      self.installStage == .waitMusicPrepare,
+                      self.phaseInternal == .authenticated else { return }
+                let md5 = Data(Insecure.MD5.hash(data: data))
+                self.log("→ Musik prepare 18/11: name=\"\(title)\" (tanpa ekstensi), \(data.count) byte, durasi \(durationSec)s, md5 \(md5.map { String(format: "%02x", $0) }.joined())")
+                self.publishInstallStatus("Mengirim metadata musik 18/11 (\(title))…")
+                self.sendCommand(RPKCommands.musicPrepare(md5: md5, name: title, size: data.count, durationSec: durationSec))
+                self.armInstallTimeout(seconds: 30, message: "Watch tidak menjawab prepare musik (18/11). Mungkin S1 reguler tidak mendukung simpan musik, atau sesi basi — Lepas channel, Connect + Tes, coba lagi. Screenshot baris DIAG MUSIK kirim ke Ben.")
+            }
+        }
+    }
+
+    /// Lagu tes bawaan app (suara ikan 3 detik, 12 KB) sebagai
+    /// base64 .txt resource seperti .rpk, supaya tes tidak
+    /// tergantung file picker / durasi metadata.
+    func uploadBundledTestMusic() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            guard let url = Bundle.main.url(forResource: "SuaraIkanTest.mp3.b64", withExtension: "txt"),
+                  let text = try? String(contentsOf: url, encoding: .utf8),
+                  let data = Data(base64Encoded: text.filter { !$0.isWhitespace }),
+                  data.count > 1000 else {
+                self.publishInstallStatus("Lagu tes bawaan app rusak/tidak ketemu.")
+                return
+            }
+            self.uploadMusic(data: data, fileName: "suara-ikan-test.mp3", durationSec: 3)
         }
     }
 
@@ -355,12 +408,19 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         bleQueue.async { [weak self] in
             guard let self, self.phaseInternal == .authenticated else {
                 self?.publishInstallStatus("Connect + auth dulu, baru cek dukungan musik."); return }
+            self.musicDiagProbe = "18/3 …, 18/10 …"
+            self.publishMusicDiag()
             self.log("→ Probe musik 18/3 (config/format) + 18/10 (daftar lagu)…")
             self.sendCommand(RPKCommands.musicConfig())
             self.bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
                 self?.sendCommand(RPKCommands.musicList())
             }
         }
+    }
+
+    private func publishMusicDiag() {
+        let line = "DIAG MUSIK: \(musicDiagProbe) | \(musicDiagPrepare) | \(musicDiagAck) | \(musicDiagResult)"
+        DispatchQueue.main.async { [weak self] in self?.musicDiagStatus = line }
     }
 
     /// Install watchface .bin (type 16). Jalur ini mengikuti spec
@@ -983,6 +1043,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         let ack = command.message(24)?.message(2)
         log("← [diag] Upload ack 22/0 raw \(raw.count)B, status100=\(command.varints[100].map { signed($0) } ?? "-"), dataUpload{\(fieldSummary(command.message(24)))}, ack{\(fieldSummary(ack))}")
+        if installFileType == 52 {
+            musicDiagAck = "22/0 status100=\(command.varints[100].map { signed($0) } ?? "-") errno=\(ack?.varints[2].map { signed($0) } ?? (ack == nil ? "tanpa-ack" : "0(absen)")) chunk=\(ack?.varints[5].map(String.init) ?? "-") resume=\(ack?.varints[4].map(String.init) ?? "-")"
+            publishMusicDiag()
+        }
         guard let ack else {
             // Stock Mi Fitness (analisis APK 27 Des): Mass prepare
             // yang balas error 1 (NOT_SUPPORT) bukan fatal — sender
@@ -991,8 +1055,12 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             // 22/0 selalu balas status100=1 tanpa ack untuk semua
             // varian md5/size, jadi ikuti fallback stock itu.
             if command.varints[100] == 1 {
-                log("[diag] 22/0 status100=1 (NOT_SUPPORT) — fallback stock: langsung upload chunk 0055, segmentLength=\(expectedSliceLength ?? 4000).")
-                startUpload(fileData: fileData, chunkSize: expectedSliceLength ?? 4000)
+                // Stock MassDataDispatcher.o(): expectedSlice<=0
+                // -> default 4096. Musik tidak punya slice dari
+                // 18/11 (field2-nya massId, bukan segment).
+                let fallbackChunk = expectedSliceLength ?? (installFileType == 52 ? 4096 : 4000)
+                log("[diag] 22/0 status100=1 (NOT_SUPPORT) — fallback stock: langsung upload chunk 0055, segmentLength=\(fallbackChunk).")
+                startUpload(fileData: fileData, chunkSize: fallbackChunk)
                 return
             }
             if installFileType == 64, uploadVariant < 4, let package = installPackage {
@@ -1023,7 +1091,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             abortInstall("Watch minta resume di offset \(resume); versi ini belum mendukung resume, install dibatalkan dengan aman. Coba lagi dari awal.")
             return
         }
-        startUpload(fileData: fileData, chunkSize: chunkSize ?? expectedSliceLength ?? 2048)
+        startUpload(fileData: fileData, chunkSize: chunkSize ?? expectedSliceLength ?? (installFileType == 52 ? 4096 : 2048))
     }
 
     private func startUpload(fileData: Data, chunkSize size: Int) {
@@ -1140,28 +1208,46 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func handleMusicPrepareReply(_ command: PBMessage, raw: Data) {
         let reply = command.message(20)?.message(9)
-        log("← [diag] Musik prepare 18/11 raw \(raw.count)B, status100=\(command.varints[100].map { signed($0) } ?? "-"), reply{\(fieldSummary(reply))}")
+        let status100 = command.varints[100].map { signed($0) } ?? "-"
+        log("← [diag] Musik prepare 18/11 raw \(raw.count)B, status100=\(status100), reply{\(fieldSummary(reply))}")
+        // Stock: onSuccess hanya lanjut kalau media field9 ada;
+        // status a: 0=lanjut sendFile, 2=DUPLICATED (dianggap
+        // sukses, tidak upload), 3=LOW_STORAGE, lain=gagal.
+        // Field2 b = massId/taskId untuk sendFile, BUKAN
+        // segmentLength (segment dari ack 22/0 / default 4096).
+        musicDiagPrepare = "18/11 status100=\(status100) status=\(reply?.varints[1].map { signed($0) } ?? "tanpa-reply") massId=\(reply?.varints[2].map(String.init) ?? "-")"
+        publishMusicDiag()
         guard installStage == .waitMusicPrepare, let data = installFileData else { return }
-        let status = reply?.varints[1] ?? 0
-        if status == 2 { abortInstall("Lagu sudah ada di watch (duplikat)."); return }
-        if status == 3 { abortInstall("Memori watch penuh untuk lagu ini."); return }
-        guard status == 0 else {
-            abortInstall("Watch menolak prepare musik (status \(signed(status))). Screenshot log kirim ke Ben."); return }
-        if let segment = reply?.varints[2], segment > 16 {
-            expectedSliceLength = Int(segment)
+        guard let reply, let status = reply.varints[1] else {
+            abortInstall("Watch menjawab 18/11 tanpa reply musik (status100=\(status100)) — prepare ditolak/tidak didukung. Screenshot baris DIAG MUSIK kirim ke Ben.")
+            return
         }
+        if status == 2 {
+            installTimeout?.cancel()
+            installStage = .idle; installFileData = nil; uploadParts = []
+            publishInstalling(false); publishInstallProgress(1)
+            publishInstallStatus("Lagu sudah ada di watch (18/11 status 2 DUPLICATED). Cek menu Musik di watch.")
+            return
+        }
+        if status == 3 { abortInstall("Memori watch penuh untuk lagu ini (18/11 status 3 LOW_STORAGE)."); return }
+        guard status == 0 else {
+            abortInstall("Watch menolak prepare musik (18/11 status \(signed(status)), status100=\(status100)). Screenshot baris DIAG MUSIK kirim ke Ben."); return }
         installStage = .waitUploadAck
-        publishInstallStatus("Prepare musik OK, minta izin upload (type 52)…")
-        log("→ Musik upload prepare 22/0 type 52, segment=\(expectedSliceLength.map(String.init) ?? "-")")
+        publishInstallStatus("Prepare musik OK (massId \(reply.varints[2].map(String.init) ?? "-")), minta izin upload 22/0 type 52…")
+        log("→ Musik upload prepare 22/0 type 52, massId=\(reply.varints[2].map(String.init) ?? "-")")
         sendCommand(RPKCommands.prepareUpload(fileType: 52,
             md5: Data(Insecure.MD5.hash(data: data)), size: data.count))
-        armInstallTimeout(seconds: 20, message: "Watch tidak menjawab prepare upload musik (22/0).")
+        armInstallTimeout(seconds: 20, message: "Watch tidak menjawab prepare upload musik (22/0). Screenshot baris DIAG MUSIK kirim ke Ben.")
     }
 
     private func handleMusicResult(_ command: PBMessage, raw: Data) {
+        // Stock mediaHandler: 18/12 field10 {1:code enum 0/1/2,
+        // 2:id bytes}; code 0 = sukses, selain itu gagal.
         let result = command.message(20)?.message(10)
         let code = result?.varints[1]
-        log("← Hasil musik 18/12: code \(code.map { signed($0) } ?? "tidak terbaca") (raw \(raw.count)B, result{\(fieldSummary(result))})")
+        log("← Hasil musik 18/12: code \(code.map { signed($0) } ?? "tidak terbaca") (raw \(raw.count)B, status100=\(command.varints[100].map { signed($0) } ?? "-"), result{\(fieldSummary(result))})")
+        musicDiagResult = "18/12 code=\(code.map { signed($0) } ?? "tanpa-code") status100=\(command.varints[100].map { signed($0) } ?? "-")"
+        publishMusicDiag()
         guard installStage == .waitMusicResult else { return }
         installTimeout?.cancel()
         let name = installFileName ?? "Lagu"
@@ -1170,14 +1256,27 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstallProgress(code == 0 ? 1 : nil)
         publishInstallStatus(code == 0
             ? "✅ Musik \(name) terupload ke watch. Cek menu Musik di watch."
-            : "Upload musik \(name) gagal di watch (code \(code.map(String.init) ?? "?")). Kirim log ini ke Ben.")
+            : "Upload musik \(name) gagal di watch (18/12 code \(code.map(String.init) ?? "?")). Screenshot baris DIAG MUSIK kirim ke Ben.")
+        if code == 0 {
+            // Verifikasi seperti stock daftar lagu: 18/10 sesudahnya.
+            bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.sendCommand(RPKCommands.musicList())
+            }
+        }
     }
 
     private func handleMusicProbe(_ command: PBMessage, raw: Data, subtype: UInt64) {
         let media = command.message(20)
-        log("← [diag] Probe musik 18/\(subtype) raw \(raw.count)B, media{\(fieldSummary(media))}, f3{\(fieldSummary(media?.message(3)))}, f7{\(fieldSummary(media?.message(7)))}")
+        let status100 = command.varints[100].map { signed($0) } ?? "-"
+        log("← [diag] Probe musik 18/\(subtype) raw \(raw.count)B, status100=\(status100), media{\(fieldSummary(media))}, f3{\(fieldSummary(media?.message(3)))}, f7{\(fieldSummary(media?.message(7)))})")
         if subtype == 3 {
-            let mask = media?.message(3)?.varints[1] ?? media?.message(3)?.varints.values.first
+            // Stock loadConfig: config field3 {1:supportFormat mask,
+            // 2,3,4:info lain}; mask bit1 mp3,2 aac,4 wav,8 wma.
+            // onError stock menganggap mask 15 (semua) — di sini
+            // status100 dicatat apa adanya untuk diag.
+            let cfg = media?.message(3)
+            let mask = cfg?.varints[1]
             var formats: [String] = []
             if let mask {
                 if mask & 1 != 0 { formats.append("MP3") }
@@ -1185,16 +1284,29 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 if mask & 4 != 0 { formats.append("WAV") }
                 if mask & 8 != 0 { formats.append("WMA") }
             }
-            publishInstallStatus(formats.isEmpty
-                ? "Probe musik: watch menjawab 18/3 tapi format tidak terbaca (mask \(mask.map(String.init) ?? "-")). Screenshot log kirim ke Ben."
-                : "Probe musik: watch mendukung format \(formats.joined(separator: ", ")).")
+            musicDiagProbe = "18/3 status100=\(status100) mask=\(mask.map(String.init) ?? "-")\(formats.isEmpty ? "" : " (\(formats.joined(separator: ",")))") f2=\(cfg?.varints[2].map(String.init) ?? "-") f3=\(cfg?.varints[3].map(String.init) ?? "-"), " + (musicDiagProbe.components(separatedBy: ", 18/10").last.map { "18/10\($0)" } ?? "18/10 —")
+            publishMusicDiag()
+            if installStage == .idle {
+                publishInstallStatus(formats.isEmpty
+                    ? "Probe musik: watch menjawab 18/3 tapi format tidak terbaca (mask \(mask.map(String.init) ?? "-"), status100=\(status100)). Screenshot baris DIAG MUSIK kirim ke Ben."
+                    : "Probe musik: watch mendukung format \(formats.joined(separator: ", ")).")
+            }
         } else {
-            let songs = media?.message(7)?.blobsList[1]?.count ?? 0
-            log("← Daftar lagu di watch: \(songs) lagu (halaman ini).")
+            let list = media?.message(7)
+            let songs = list?.blobsList[1]?.count ?? 0
+            log("← Daftar lagu di watch: \(songs) lagu (halaman ini), total field2=\(list?.varints[2].map(String.init) ?? "-").")
+            let head = musicDiagProbe.components(separatedBy: ", 18/10").first ?? "18/3 —"
+            musicDiagProbe = "\(head), 18/10 status100=\(status100) lagu=\(songs) total=\(list?.varints[2].map(String.init) ?? "-")"
+            publishMusicDiag()
         }
     }
 
     private func abortInstall(_ message: String) {
+        if installFileType == 52 {
+            musicDiagResult = musicDiagResult.hasSuffix("—") || musicDiagResult.hasSuffix("…")
+                ? "18/12 — (berhenti: \(message.prefix(60))…)" : musicDiagResult
+            publishMusicDiag()
+        }
         installTimeout?.cancel()
         installStage = .idle
         installPackage = nil

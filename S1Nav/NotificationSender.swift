@@ -1,10 +1,81 @@
 import Foundation
 import UserNotifications
 
+/// Kebijakan anti-spam notifikasi navigasi ala BandNav: notifikasi
+/// hanya dikirim saat manuver berganti atau jarak masuk bucket yang
+/// lebih dekat (500/300/200/100/50/20 m). Bucket yang sama tidak
+/// pernah dikirim ulang, dan jarak yang naik lagi (GPS jitter) tidak
+/// memicu kirim ulang saat turun kembali ke bucket yang sudah terkirim.
+/// Ini perbaikan bug lama: notifikasi yang sama berulang tiap ~10 detik.
+struct NavNotificationPolicy {
+    /// Ambang bucket jarak (meter), dari jauh ke dekat.
+    static let thresholds: [Double] = [500, 300, 200, 100, 50, 20]
+    /// Bucket <= ini dianggap "sebentar lagi": notifikasi masuk =
+    /// getar pulse sekali di watch (Command 7/0 terbukti bergetar;
+    /// find-device 2/18 belum terbukti di S1 reguler, lihat
+    /// XiaomiAuth.findCommand).
+    static let urgentThreshold: Double = 50
+    /// Jeda minimum antar-kiriman bucket (manuver berganti boleh
+    /// menembus jeda ini). Kiriman yang tertahan jeda TIDAK dicatat,
+    /// jadi update GPS berikutnya tetap mengirim bucket itu.
+    var minimumInterval: TimeInterval = 2.5
+
+    enum Decision: Equatable {
+        case send(bucket: Double?, urgent: Bool)
+        case skip(reason: String)
+    }
+
+    private var lastStepKey: String?
+    private var closestBucketRank: Int?
+    private var lastSentAt: Date?
+
+    /// Bucket untuk jarak: ambang terkecil yang masih >= jarak.
+    /// > 500 m = nil (di luar bucket; hanya kiriman awal manuver).
+    static func bucket(forDistance meters: Double) -> Double? {
+        thresholds.last { meters <= $0 }
+    }
+
+    mutating func reset() {
+        lastStepKey = nil
+        closestBucketRank = nil
+        lastSentAt = nil
+    }
+
+    /// `stepKey` identitas manuver yang sedang didekati (mis. id
+    /// NavStep). Ganti key = manuver baru = selalu kirim.
+    mutating func decide(stepKey: String, distanceMeters: Double,
+                         now: Date = Date()) -> Decision {
+        let bucket = Self.bucket(forDistance: distanceMeters)
+        let rank = bucket.flatMap { Self.thresholds.firstIndex(of: $0) }
+        let urgent = (bucket ?? .infinity) <= Self.urgentThreshold
+
+        if stepKey != lastStepKey {
+            lastStepKey = stepKey
+            closestBucketRank = rank
+            lastSentAt = now
+            return .send(bucket: bucket, urgent: urgent)
+        }
+        guard let rank else {
+            return .skip(reason: "masih >500 m, tunggu bucket 500")
+        }
+        if let closest = closestBucketRank, rank <= closest {
+            return .skip(reason: "bucket \(Int(Self.thresholds[rank])) m sudah terkirim")
+        }
+        if let lastSentAt, now.timeIntervalSince(lastSentAt) < minimumInterval {
+            return .skip(reason: "jeda minimum \(minimumInterval) dtk")
+        }
+        closestBucketRank = rank
+        lastSentAt = now
+        return .send(bucket: bucket, urgent: urgent)
+    }
+}
+
 /// Jalur tahap 1: kirim petunjuk arah sebagai local notification iPhone.
 /// Harapannya Mi Fitness meneruskan notifikasi app ini ke Watch S1
 /// (sama seperti notifikasi app lain yang diizinkan di Mi Fitness).
 /// Ini BUKAN koneksi langsung ke watch — lihat README untuk batasannya.
+/// Jalur utama sekarang BLE langsung (BLEManager.sendTurnNotification);
+/// format judul/isi di sini dipakai bersama kedua jalur.
 enum NotificationSender {
 
     static func requestPermission() async -> Bool {
@@ -16,27 +87,44 @@ enum NotificationSender {
         }
     }
 
-    /// Format judul/isi sesuai gaya layar yang dipilih.
+    /// Jarak untuk judul: bulat ke 10 m terdekat di bawah 1 km
+    /// (83 -> "80 m", 47 -> "50 m"), km satu desimal di atasnya.
+    static func titleDistance(_ meters: Double) -> String {
+        if meters >= 1000 { return formatDistance(meters) }
+        if meters < 5 { return "0 m" }
+        let rounded = max(10, (meters / 10).rounded() * 10)
+        return "\(Int(rounded)) m"
+    }
+
+    /// Format BandNav: judul = panah besar digandakan + jarak ke
+    /// manuver ("⬅️⬅️ 80 m"), isi = instruksi/jalan + langkah
+    /// sesudahnya. `distanceMeters` adalah jarak tersisa menuju
+    /// manuver `step` (bukan panjang langkahnya).
+    static func formatted(step: NavStep, distanceMeters: Double,
+                          nextStep: NavStep?, style: ScreenStyle,
+                          remainingMeters: Double,
+                          urgent: Bool = false) -> (title: String, body: String) {
+        let glyph = step.arrowEmoji
+        let title = "\(glyph)\(glyph) \(titleDistance(distanceMeters))"
+        var body = (urgent ? "Sebentar lagi: " : "") + step.instruction
+        if let notice = step.notice, style == .lengkap {
+            body += "\n\(notice)"
+        }
+        if let next = nextStep {
+            body += "\nLalu \(next.arrowEmoji) \(titleDistance(next.distanceMeters)) — \(next.instruction)"
+        }
+        if style == .lengkap {
+            body += "\nSisa \(formatDistance(remainingMeters))"
+        }
+        return (title, body)
+    }
+
+    /// Kompatibilitas pemanggil lama: jarak = panjang langkah itu sendiri.
     static func formatted(step: NavStep, nextStep: NavStep?, style: ScreenStyle,
                           remainingMeters: Double) -> (title: String, body: String) {
-        let dist = formatDistance(step.distanceMeters)
-        switch style {
-        case .dasbor:
-            return ("\(step.arrowEmoji) \(dist)", step.instruction)
-        case .duaBelokan:
-            var body = step.instruction
-            if let next = nextStep {
-                body += "\nLalu \(next.arrowEmoji) \(formatDistance(next.distanceMeters)) — \(next.instruction)"
-            }
-            return ("\(step.arrowEmoji) \(dist)", body)
-        case .lengkap:
-            return ("\(step.arrowEmoji) \(dist) • sisa \(formatDistance(remainingMeters))",
-                    step.instruction + (step.notice.map { "\n\($0)" } ?? ""))
-        case .peta:
-            // Peta beneran tidak bisa lewat notifikasi teks.
-            return ("\(step.arrowEmoji) \(dist)",
-                    step.instruction + "\n(gaya Peta butuh BLE langsung, belum jalan)")
-        }
+        formatted(step: step, distanceMeters: step.distanceMeters,
+                  nextStep: nextStep, style: style,
+                  remainingMeters: remainingMeters)
     }
 
     static func send(step: NavStep, nextStep: NavStep?, style: ScreenStyle,
@@ -55,7 +143,11 @@ enum NotificationSender {
              remainingMeters: 1400, vibrate: vibrate)
     }
 
-    private static func sendRaw(title: String, body: String, vibrate: Bool) {
+    /// Kirim judul/isi yang sudah diformat sebagai notifikasi lokal
+    /// (fallback kalau BLE langsung belum auth). Identifier selalu
+    /// unik per kiriman supaya watch/iOS tidak menyembunyikannya
+    /// sebagai duplikat.
+    static func sendRaw(title: String, body: String, vibrate: Bool) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body

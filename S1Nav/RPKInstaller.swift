@@ -203,15 +203,25 @@ enum RPKCommands {
     }
 
     /// Musik: metadata Command{18,11}, payload field 20 (media),
-    /// vhg field 8 -> {1: cig{1:id=md5,2:name,3:size,4:durationSec,
-    /// 5:album,6:artist}} (dex Mi Fitness v2.2 MusicPushImpl).
-    /// File dikirim Mass type 52 (3*16+4, terbukti dari MassDataSender
+    /// field 8 -> {1: song{1:id=md5 bytes mentah,2:name=judul tanpa
+    /// ekstensi,3:size,4:durationDetik,5:album,6:artist}}.
+    /// Dex stock (MusicPushImpl.preSendFile + proto writeTo):
+    /// md5 = MD5Util.getFileMD5Bytes (16 byte, bukan hex), name =
+    /// MediaStore title (bukan nama file), duration = bean ms/1000,
+    /// album/artist null -> "". Serialisasi nano MENGHILANGKAN
+    /// duration 0 dan album/artist kosong — ikuti persis, jangan
+    /// kirim field kosong eksplisit.
+    /// File dikirim Mass type 52 (3*16+4, MassDataSender
     /// getDataTypeByte) lewat prepare 22/0 yang sama seperti RPK.
-    static func musicPrepare(md5: Data, name: String, size: Int, durationSec: Int) -> Data {
+    static func musicPrepare(md5: Data, name: String, size: Int,
+                             durationSec: Int, album: String = "",
+                             artist: String = "") -> Data {
         var song = PBWriter()
         song.bytes(1, md5); song.string(2, name)
-        song.varint(3, UInt64(size)); song.varint(4, UInt64(max(0, durationSec)))
-        song.string(5, ""); song.string(6, "")
+        song.varint(3, UInt64(size))
+        if durationSec > 0 { song.varint(4, UInt64(durationSec)) }
+        if !album.isEmpty { song.string(5, album) }
+        if !artist.isEmpty { song.string(6, artist) }
         var wrap = PBWriter(); wrap.message(1, song)
         var media = PBWriter(); media.message(8, wrap)
         return command(type: 18, subtype: 11, payloadField: 20, payload: media)

@@ -45,6 +45,96 @@ enum TransportMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Jenis manuver belokan, diparsing dari teks instruksi MKDirections
+/// (Bahasa Indonesia + Inggris). Urutan cek di `parse` penting:
+/// bundaran/putar-balik/tajam/sedikit harus menang atas kiri/kanan polos,
+/// mis. "putar balik ke kiri" adalah U-turn, bukan belok kiri.
+enum Maneuver: Equatable {
+    case straight
+    case slightLeft, slightRight   // termasuk "keep left/right", "tetap di kiri"
+    case left, right
+    case sharpLeft, sharpRight
+    case uTurnLeft, uTurnRight
+    case roundabout
+    case arrive
+
+    /// Panah besar untuk judul notifikasi watch. Ditaruh paling depan
+    /// dan digandakan di judul (lihat NotificationSender) supaya
+    /// kebaca sekilas di layar kecil.
+    var arrowGlyph: String {
+        switch self {
+        case .straight: return "⬆️"
+        case .slightLeft: return "↖️"
+        case .slightRight: return "↗️"
+        case .left: return "⬅️"
+        case .right: return "➡️"
+        case .sharpLeft: return "↙️"
+        case .sharpRight: return "↘️"
+        case .uTurnLeft: return "↩️"
+        case .uTurnRight: return "↪️"
+        case .roundabout: return "🔄"
+        case .arrive: return "🏁"
+        }
+    }
+
+    /// Simbol SF untuk tampilan di iPhone.
+    var sfSymbol: String {
+        switch self {
+        case .straight: return "arrow.up"
+        case .slightLeft: return "arrow.up.left"
+        case .slightRight: return "arrow.up.right"
+        case .left: return "arrow.turn.up.left"
+        case .right: return "arrow.turn.up.right"
+        case .sharpLeft: return "arrow.turn.down.left"
+        case .sharpRight: return "arrow.turn.down.right"
+        case .uTurnLeft: return "arrow.uturn.up"
+        case .uTurnRight: return "arrow.uturn.right"
+        case .roundabout: return "arrow.triangle.2.circlepath"
+        case .arrive: return "flag.checkered"
+        }
+    }
+
+    static func parse(instruction: String) -> Maneuver {
+        let t = instruction.lowercased()
+        func has(_ words: [String]) -> Bool { words.contains { t.contains($0) } }
+        // Arah yang disebut duluan menang kalau dua-duanya muncul
+        // ("belok kiri lalu kanan" -> kiri).
+        func firstDirection() -> Maneuver? {
+            let leftAt = ["kiri", "left"].compactMap { t.range(of: $0)?.lowerBound }.min()
+            let rightAt = ["kanan", "right"].compactMap { t.range(of: $0)?.lowerBound }.min()
+            switch (leftAt, rightAt) {
+            case let (l?, r?): return l < r ? .left : .right
+            case (_?, nil): return .left
+            case (nil, _?): return .right
+            case (nil, nil): return nil
+            }
+        }
+
+        if has(["tiba di", "sampai di tujuan", "arrive", "destination is",
+                "tujuan berada", "you have arrived"]) {
+            return .arrive
+        }
+        if has(["bundaran", "roundabout", "rotary", "traffic circle"]) {
+            return .roundabout
+        }
+        if has(["putar balik", "balik arah", "u-turn", "uturn", "make a u"]) {
+            return firstDirection() == .right ? .uTurnRight : .uTurnLeft
+        }
+        if has(["tajam", "sharp", "hard left", "hard right"]) {
+            return firstDirection() == .right ? .sharpRight : .sharpLeft
+        }
+        if has(["sedikit", "slight", "agak", "condong", "bear left", "bear right",
+                "keep left", "keep right", "tetap di kiri", "tetap di kanan",
+                "jalur kiri", "jalur kanan", "stay left", "stay right"]) {
+            return firstDirection() == .right ? .slightRight : .slightLeft
+        }
+        if let direction = firstDirection() { return direction }
+        // "lurus/straight/lanjut/continue/head/menuju/ambil pintu keluar"
+        // tanpa arah = jalan terus.
+        return .straight
+    }
+}
+
 /// Satu langkah belokan dari MKDirections, disederhanakan untuk ditampilkan/dikirim.
 struct NavStep: Identifiable, Equatable {
     let id = UUID()
@@ -52,24 +142,9 @@ struct NavStep: Identifiable, Equatable {
     let distanceMeters: Double
     let notice: String?
 
-    var arrowSymbol: String {
-        let t = instruction.lowercased()
-        if t.contains("kiri") || t.contains("left") { return "arrow.turn.up.left" }
-        if t.contains("kanan") || t.contains("right") { return "arrow.turn.up.right" }
-        if t.contains("putar balik") || t.contains("u-turn") { return "arrow.uturn.up" }
-        if t.contains("tiba") || t.contains("sampai") || t.contains("arrive") { return "flag.checkered" }
-        return "arrow.up"
-    }
-
-    var arrowEmoji: String {
-        switch arrowSymbol {
-        case "arrow.turn.up.left": return "⬅️"
-        case "arrow.turn.up.right": return "➡️"
-        case "arrow.uturn.up": return "↩️"
-        case "flag.checkered": return "🏁"
-        default: return "⬆️"
-        }
-    }
+    var maneuver: Maneuver { Maneuver.parse(instruction: instruction) }
+    var arrowSymbol: String { maneuver.sfSymbol }
+    var arrowEmoji: String { maneuver.arrowGlyph }
 }
 
 func formatDistance(_ meters: Double) -> String {
