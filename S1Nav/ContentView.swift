@@ -319,6 +319,17 @@ struct WatchAppsView: View {
     @EnvironmentObject var ble: BLEManager
     @State private var showRpkPicker = false
     @State private var appToDelete: BLEManager.WatchApp?
+    @State private var showFacePicker = false
+    @State private var catalogFaces: [CatalogFace] = []
+    @State private var catalogStatus: String?
+    @State private var catalogLoading = false
+
+    struct CatalogFace: Identifiable {
+        let id: String
+        let name: String
+        let previewURL: URL?
+        let downloadURL: URL?
+    }
 
     var body: some View {
         NavigationStack {
@@ -371,6 +382,44 @@ struct WatchAppsView: View {
                         }
                     }
                 }
+                Section("Watchface (katalog komunitas)") {
+                    Text("Katalog dari miwatch.conversmod.ru. App hanya mengirim model watch (M2112W1), tanpa MAC/DID/akun. Install watchface via BLE belum terverifikasi di S1.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button(catalogLoading ? "Memuat katalog…" : "Muat katalog watchface") {
+                        Task { await loadCatalog() }
+                    }
+                    .disabled(catalogLoading)
+                    Button("Pilih file watchface .bin dari Files…") { showFacePicker = true }
+                        .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    if let catalogStatus {
+                        Text(catalogStatus).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    ForEach(catalogFaces) { face in
+                        HStack(spacing: 12) {
+                            if let preview = face.previewURL {
+                                AsyncImage(url: preview) { image in
+                                    image.resizable().scaledToFill()
+                                } placeholder: {
+                                    Color.gray.opacity(0.2)
+                                }
+                                .frame(width: 56, height: 56)
+                                .clipShape(Circle())
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(face.name)
+                                if face.downloadURL == nil {
+                                    Text("Link download tidak ada di katalog")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Button("Install") {
+                                Task { await downloadAndInstall(face) }
+                            }
+                            .disabled(face.downloadURL == nil || !ble.isAuthenticated || ble.isInstallingApp)
+                        }
+                    }
+                }
                 if !ble.logLines.isEmpty {
                     Section("Log") {
                         ForEach(Array(ble.logLines.suffix(40).enumerated()), id: \.offset) { _, line in
@@ -393,6 +442,17 @@ struct WatchAppsView: View {
                 }
                 Button("Batal", role: .cancel) { appToDelete = nil }
             }
+            .fileImporter(isPresented: $showFacePicker,
+                          allowedContentTypes: [.data],
+                          allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url) {
+                        ble.installWatchface(data: data, fileName: url.lastPathComponent)
+                    }
+                }
+            }
             .fileImporter(isPresented: $showRpkPicker,
                           allowedContentTypes: [.data],
                           allowsMultipleSelection: false) { result in
@@ -405,5 +465,87 @@ struct WatchAppsView: View {
                 }
             }
         }
+    }
+
+    // Katalog conversmod: hanya parameter model yang dikirim.
+    private func loadCatalog() async {
+        catalogLoading = true
+        defer { catalogLoading = false }
+        let endpoints = [
+            "https://miwatch.conversmod.ru/api/watchface/get_hot_watchface_list?model=M2112W1",
+            "https://miwatch.conversmod.ru/api/watchface/get_watchface_list?model=M2112W1"
+        ]
+        for endpoint in endpoints {
+            guard let url = URL(string: endpoint),
+                  let (data, response) = try? await URLSession.shared.data(from: url),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data)
+            else { continue }
+            let faces = Self.parseCatalog(json)
+            if !faces.isEmpty {
+                catalogFaces = faces
+                catalogStatus = "\(faces.count) watchface dari katalog."
+                return
+            }
+        }
+        catalogStatus = "Katalog tidak bisa dimuat / formatnya berubah. Coba lagi nanti, atau install dari file .bin."
+    }
+
+    private func downloadAndInstall(_ face: CatalogFace) async {
+        guard let url = face.downloadURL else { return }
+        catalogStatus = "Mengunduh \(face.name)…"
+        do {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            guard (response as? HTTPURLResponse)?.statusCode == 200, data.count > 1000 else {
+                catalogStatus = "Download \(face.name) gagal."
+                return
+            }
+            catalogStatus = nil
+            ble.installWatchface(data: data, fileName: face.name)
+        } catch {
+            catalogStatus = "Download gagal: \(error.localizedDescription)"
+        }
+    }
+
+    /// Parser generik: cari objek JSON yang punya nama + URL preview/download,
+    /// karena bentuk persis API komunitas ini tidak terdokumentasi.
+    private static func parseCatalog(_ json: Any) -> [CatalogFace] {
+        var faces: [CatalogFace] = []
+        var seen = Set<String>()
+        func urlValue(_ dict: [String: Any], keys: [String]) -> URL? {
+            for key in keys {
+                if let value = dict[key] as? String,
+                   let url = URL(string: value),
+                   url.scheme == "https" || url.scheme == "http" {
+                    return url
+                }
+            }
+            return nil
+        }
+        func walk(_ value: Any) {
+            if faces.count >= 60 { return }
+            if let dict = value as? [String: Any] {
+                let name = (dict["name"] as? String) ?? (dict["title"] as? String)
+                    ?? (dict["face_name"] as? String)
+                let preview = urlValue(dict, keys: ["preview", "preview_url", "image",
+                                                    "image_url", "icon", "icon_url", "cover"])
+                let download = urlValue(dict, keys: ["download_url", "download", "file_url",
+                                                     "url", "bin_url", "package_url"])
+                if let name, !name.isEmpty, preview != nil || download != nil {
+                    let id = (dict["id"] as? NSNumber)?.stringValue
+                        ?? (dict["id"] as? String) ?? name
+                    if seen.insert(id).inserted {
+                        faces.append(CatalogFace(id: id, name: name,
+                                                 previewURL: preview,
+                                                 downloadURL: download))
+                    }
+                }
+                for child in dict.values { walk(child) }
+            } else if let array = value as? [Any] {
+                for child in array { walk(child) }
+            }
+        }
+        walk(json)
+        return faces
     }
 }

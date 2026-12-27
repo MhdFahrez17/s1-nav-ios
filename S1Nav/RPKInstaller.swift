@@ -44,8 +44,11 @@ struct RPKPackage {
 
     /// Mass buffer: 00 | type64 | md5(16) | size u32LE | file | crc32 u32LE
     /// (CRC32 zlib atas semua byte sebelumnya).
-    func massBuffer() -> Data {
-        var buffer = Data([0, 64])
+    func massBuffer() -> Data { Self.massBuffer(fileType: 64, data: data) }
+
+    static func massBuffer(fileType: UInt8, data: Data) -> Data {
+        var buffer = Data([0, fileType])
+        let md5 = Data(Insecure.MD5.hash(data: data))
         buffer.append(md5)
         buffer.append(Self.u32LE(UInt32(data.count)))
         buffer.append(data)
@@ -163,13 +166,30 @@ enum RPKCommands {
     }
 
     static func prepareUpload(_ package: RPKPackage) -> Data {
+        prepareUpload(fileType: 64, md5: package.md5, size: package.data.count)
+    }
+
+    /// fileType 64 = RPK, 16 = watchface. Type 32 (firmware) tidak pernah
+    /// dikirim dari app ini.
+    static func prepareUpload(fileType: UInt64, md5: Data, size: Int) -> Data {
         var request = PBWriter()
-        request.varint(1, 64) // file type: quick app / RPK, bukan firmware
-        request.bytes(2, package.md5)
-        request.varint(3, UInt64(package.data.count))
+        request.varint(1, fileType)
+        request.bytes(2, md5)
+        request.varint(3, UInt64(size))
         var upload = PBWriter()
         upload.message(1, request)
         return command(type: 22, subtype: 0, payloadField: 24, payload: upload)
+    }
+
+    /// Watchface install prepare Command{4,4}: watchface(6).
+    /// watchfaceInstallStart(6){id=1, size=2}. Belum terverifikasi di S1.
+    static func prepareWatchface(id: String, size: Int) -> Data {
+        var start = PBWriter()
+        start.string(1, id)
+        start.varint(2, UInt64(size))
+        var watchface = PBWriter()
+        watchface.message(6, start)
+        return command(type: 4, subtype: 4, payloadField: 6, payload: watchface)
     }
 
     static func deleteApp(package: String, sha: Data) -> Data {

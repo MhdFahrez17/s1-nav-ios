@@ -1,6 +1,7 @@
 import Foundation
 import CoreBluetooth
 import Combine
+import CryptoKit
 
 /// Tahap 2: koneksi BLE langsung ke Xiaomi Watch S1 (MIUI Watch 1.0,
 /// firmware 1.4.174) lewat channel V1 FE95.
@@ -118,9 +119,12 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
 
     // Flood guard paket masuk.
     private var uploadCharacteristic: CBCharacteristic?
-    private enum InstallStage { case idle, waitPrepare, waitUploadAck, uploading, waitResult }
+    private enum InstallStage { case idle, waitPrepare, waitFacePrepare, waitUploadAck, uploading, waitResult, waitFaceResult }
     private var installStage: InstallStage = .idle
     private var installPackage: RPKPackage?
+    private var installFileName: String?
+    private var installFileData: Data?
+    private var installFileType: UInt8 = 64
     private var uploadParts: [Data] = []
     private var uploadIndex = 0
     private var installTimeout: DispatchWorkItem?
@@ -215,6 +219,46 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
             self.beginInstall(package)
+        }
+    }
+
+    /// Install watchface .bin (type 16). Jalur ini mengikuti spec
+    /// protokol yang sama, tapi BELUM terverifikasi di Watch S1.
+    func installWatchface(data: Data, fileName: String) {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.phaseInternal == .authenticated else {
+                self.publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru install watchface.")
+                return
+            }
+            guard self.installStage == .idle else {
+                self.publishInstallStatus("Install lain sedang berjalan, tunggu selesai dulu.")
+                return
+            }
+            self.enableUploadChannel()
+            guard self.channels[Self.v1Upload] != nil else {
+                self.publishInstallStatus("Channel upload 0055 tidak tersedia.")
+                return
+            }
+            // ID watchface ada di offset 0x28 file .bin (header 5A A5).
+            var faceId = "0"
+            if data.count > 0x40, data[0] == 0x5A, data[1] == 0xA5 {
+                let raw = data[0x28..<min(0x28 + 16, data.count)]
+                if let end = raw.firstIndex(of: 0) {
+                    faceId = String(data: raw[..<end], encoding: .utf8) ?? "0"
+                }
+            }
+            self.installPackage = nil
+            self.installFileName = fileName
+            self.installFileData = data
+            self.installFileType = 16
+            self.installStage = .waitFacePrepare
+            self.publishInstalling(true)
+            self.publishInstallProgress(0)
+            self.publishInstallStatus("Menyiapkan install watchface \(fileName) (belum terverifikasi di S1)…")
+            self.log("→ Watchface prepare 4/4: id \(faceId), \(data.count) byte")
+            self.sendCommand(RPKCommands.prepareWatchface(id: faceId, size: data.count))
+            self.armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare watchface (4/4).")
         }
     }
 
@@ -438,6 +482,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             publishInstallStatus("Aplikasi terhapus (cek daftar).")
         case (22, 0):
             handleUploadAck(command)
+        case (4, 4):
+            handleWatchfacePrepareReply(command)
+        case (4, 5):
+            handleWatchfaceResult(command, raw: body)
         default:
             logThrottled("cmd", "← Command \(type)/\(subtype) (\(body.count) byte)")
         }
@@ -582,6 +630,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         installPackage = package
+        installFileName = package.name
+        installFileData = package.data
+        installFileType = 64
         installStage = .waitPrepare
         publishInstalling(true)
         publishInstallProgress(0)
@@ -633,7 +684,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func handleUploadAck(_ command: PBMessage) {
-        guard installStage == .waitUploadAck, let package = installPackage else {
+        guard installStage == .waitUploadAck,
+              let fileData = installPackage?.data ?? installFileData else {
             logThrottled("uplack", "← Balasan upload di luar sesi install, diabaikan.")
             return
         }
@@ -655,7 +707,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             abortInstall("chunkSize dari watch tidak masuk akal (\(size)), install dibatalkan.")
             return
         }
-        let buffer = package.massBuffer()
+        let buffer = RPKPackage.massBuffer(fileType: installFileType, data: fileData)
         let sliceSize = size - 4
         let total = (buffer.count + sliceSize - 1) / sliceSize
         guard total <= 65535 else {
@@ -671,7 +723,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         uploadIndex = 0
         installStage = .uploading
-        publishInstallStatus("Mengupload \(package.name): \(total) potongan…")
+        publishInstallStatus("Mengupload \(installPackage?.name ?? installFileName ?? "file"): \(total) potongan…")
         log("→ Upload \(buffer.count) byte dalam \(total) potongan ke 0055…")
         armInstallTimeout(seconds: 120, message: "Upload .rpk timeout.")
         sendNextUploadPart()
@@ -680,10 +732,17 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private func sendNextUploadPart() {
         guard installStage == .uploading else { return }
         guard uploadIndex < uploadParts.count else {
-            installStage = .waitResult
-            publishInstallStatus("Upload selesai, watch sedang verifikasi + install…")
-            log("→ Semua potongan ter-ack. Menunggu hasil install 20/2…")
-            armInstallTimeout(seconds: 60, message: "Watch tidak mengirim hasil install (20/2) dalam 60 detik. Cek daftar aplikasi di watch.")
+            if installFileType == 16 {
+                installStage = .waitFaceResult
+                publishInstallStatus("Upload watchface selesai, menunggu hasil 4/5…")
+                log("→ Semua potongan ter-ack. Menunggu hasil watchface 4/5…")
+                armInstallTimeout(seconds: 60, message: "Watch tidak mengirim hasil watchface (4/5) dalam 60 detik. Cek watchface di watch.")
+            } else {
+                installStage = .waitResult
+                publishInstallStatus("Upload selesai, watch sedang verifikasi + install…")
+                log("→ Semua potongan ter-ack. Menunggu hasil install 20/2…")
+                armInstallTimeout(seconds: 60, message: "Watch tidak mengirim hasil install (20/2) dalam 60 detik. Cek daftar aplikasi di watch.")
+            }
             return
         }
         let part = uploadParts[uploadIndex]
@@ -707,6 +766,44 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         } else {
             publishInstallStatus("Install \(name) gagal di watch (code \(code.map(String.init) ?? "?"): 1 error, 2 verifikasi gagal). Kirim log ini ke Ben.")
         }
+    }
+
+    private func handleWatchfacePrepareReply(_ command: PBMessage) {
+        guard installStage == .waitFacePrepare, let data = installFileData else {
+            logThrottled("faceprep", "← Balasan prepare watchface di luar sesi, diabaikan.")
+            return
+        }
+        let status = command.message(6)?.message(5)?.varints[1]
+        log("← Prepare watchface: status \(status.map(String.init) ?? "tidak terbaca").")
+        if let status, status != 0 {
+            abortInstall("Watch menolak prepare watchface (status \(status)).")
+            return
+        }
+        installStage = .waitUploadAck
+        publishInstallStatus("Prepare watchface OK, minta izin upload…")
+        sendCommand(RPKCommands.prepareUpload(
+            fileType: 16,
+            md5: Data(Insecure.MD5.hash(data: data)),
+            size: data.count))
+        armInstallTimeout(seconds: 15, message: "Watch tidak menjawab prepare upload watchface (22/0).")
+    }
+
+    private func handleWatchfaceResult(_ command: PBMessage, raw: Data) {
+        // Kode hasil watchface (AstroBox): 0 verifikasi gagal,
+        // 1 install gagal, 2 sukses, 3 sudah dipakai.
+        let finish = command.message(6)?.message(7)
+        let code = finish?.varints[2] ?? finish?.varints.values.first
+        log("← Hasil watchface 4/5: code \(code.map(String.init) ?? "tidak terbaca") (raw \(raw.count) byte).")
+        installTimeout?.cancel()
+        let name = installFileName ?? "Watchface"
+        installStage = .idle
+        installFileData = nil
+        uploadParts = []
+        publishInstalling(false)
+        publishInstallProgress(code == 2 || code == 3 ? 1 : nil)
+        publishInstallStatus(code == 2 || code == 3
+            ? "✅ Watchface \(name) terinstall. Cek layar watch."
+            : "Install watchface \(name) gagal (code \(code.map(String.init) ?? "?")). Kirim log ini ke Ben.")
     }
 
     private func abortInstall(_ message: String) {
