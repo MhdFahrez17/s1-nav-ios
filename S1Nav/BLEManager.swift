@@ -149,6 +149,15 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var pendingResultPackage: String?
     private var lastTurnKey = ""
     private var lastTurnAt = Date.distantPast
+    // Auto-refresh sesi basi sebelum install (Fahrez kena prepare
+    // timeout 2x karena sesi auth lama tidak dijawab watch lagi):
+    // kalau balasan watch terakhir >45 detik lalu, atau 20/0+prepare
+    // tidak dijawab, app reconnect+auth ulang sekali lalu install
+    // dilanjutkan otomatis. Identitas sesi (iOS/Android) dipertahankan.
+    private var lastWatchReplyAt = Date.distantPast
+    private var lastDevice: DiscoveredDevice?
+    private var pendingInstallAfterRefresh: RPKPackage?
+    private var installRefreshAllowed = true
     // True selama install berjalan: notifikasi belokan ditahan supaya
     // prepare/upload jadi satu-satunya pesan dalam penerbangan.
     private var installActiveFlag = false
@@ -211,6 +220,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 title: "➡️ 120 m",
                 body: "Belok kanan ke Jl. Asia Afrika\nTes BLE langsung S1 Nav #\(self.notificationCounter)")]
             self.sessionDeviceType = deviceType
+            self.pendingInstallAfterRefresh = nil
             self.log("Connect+Tes: identitas companion sesi ini = \(deviceType.logLabel).")
             self.connectOnQueue(device)
         }
@@ -370,6 +380,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     func releaseChannel() {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            self.pendingInstallAfterRefresh = nil
             self.teardownOnQueue()
             self.setPhase(.idle)
             self.log("Channel dilepas. Mi Fitness bisa connect/sync lagi.")
@@ -444,6 +455,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         stopScanOnQueue()
         sessionGeneration += 1
         let generation = sessionGeneration
+        lastDevice = device
         peripheral = device.peripheral
         device.peripheral.delegate = self
         characteristics = [:]
@@ -502,6 +514,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func handleCommand(_ body: Data) {
+        lastWatchReplyAt = Date()
         guard let command = PBMessage(body) else {
             logThrottled("nonpb", "← Pesan bukan protobuf Command (\(body.count) byte), diabaikan.")
             return
@@ -566,6 +579,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             if !pending.isEmpty {
                 log("→ Notifikasi tes terkirim. Cek watch: harus muncul + getar.")
             }
+            if let resume = pendingInstallAfterRefresh {
+                pendingInstallAfterRefresh = nil
+                log("[diag] Sesi segar, lanjut install \(resume.name) otomatis.")
+                publishInstallStatus("Sesi diperbarui, lanjut install \(resume.name)…")
+                bleQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.beginInstall(resume, allowRefresh: false)
+                }
+            }
         case (20, 0):
             handleAppList(command, raw: body)
         case (20, 1):
@@ -626,6 +647,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 logThrottled("activity", "← \(uuid.uuidString) \(body.count) byte (diabaikan)")
             }
         case .acknowledged(let accepted):
+            lastWatchReplyAt = Date()
             if uuid == Self.v1Upload, installStage == .uploading {
                 if accepted {
                     uploadIndex += 1
@@ -714,13 +736,18 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func beginInstall(_ package: RPKPackage) {
+    private func beginInstall(_ package: RPKPackage, allowRefresh: Bool = true) {
         guard phaseInternal == .authenticated else {
             publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru install \(package.name).")
             return
         }
         guard installStage == .idle else {
             publishInstallStatus("Install lain sedang berjalan, tunggu selesai dulu.")
+            return
+        }
+        installRefreshAllowed = allowRefresh
+        if allowRefresh, Date().timeIntervalSince(lastWatchReplyAt) > 45 {
+            refreshSessionThenInstall(package, reason: "balasan watch terakhir \(Int(Date().timeIntervalSince(lastWatchReplyAt))) detik lalu")
             return
         }
         enableUploadChannel()
@@ -752,6 +779,28 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         listAppsReplied = false
         sendCommand(RPKCommands.listApps())
         armInstallTimeout(seconds: 6, message: "__list_before_prepare__")
+    }
+
+    /// Reconnect + auth ulang sekali, lalu install dilanjutkan
+    /// otomatis (lihat pendingInstallAfterRefresh di auth sukses).
+    /// Identitas companion sesi dipertahankan; tidak unpair/reset.
+    private func refreshSessionThenInstall(_ package: RPKPackage, reason: String) {
+        guard let device = lastDevice else {
+            abortInstall("Sesi basi (\(reason)) dan perangkat tidak dikenal untuk reconnect. Lepas channel, Connect + Tes, lalu Install lagi.")
+            return
+        }
+        log("[diag] Sesi dianggap basi (\(reason)). Reconnect + auth ulang otomatis, install \(package.name) dilanjutkan sesudahnya.")
+        pendingInstallAfterRefresh = package
+        pendingAfterAuth = []
+        installStage = .idle
+        installPackage = nil
+        teardownOnQueue()
+        publishInstalling(true)
+        publishInstallStatus("Sesi basi, reconnect + auth ulang otomatis…")
+        bleQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.pendingInstallAfterRefresh != nil else { return }
+            self.connectOnQueue(device)
+        }
     }
 
     /// Kirim prepare 20/1 setelah channel 0052 kosong (sole in-flight).
@@ -1053,9 +1102,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.installStage != .idle else { return }
             if message == "__list_before_prepare__" {
-                self.log("[diag] 20/0 sebelum prepare tidak dijawab 6 detik; lanjut prepare 20/1 tetap.")
                 self.listAppsReplied = true
-                self.sendPrepareWhenChannelFree(attempt: 1)
+                if self.installRefreshAllowed, let package = self.installPackage {
+                    self.installRefreshAllowed = false
+                    self.refreshSessionThenInstall(package, reason: "20/0 sebelum prepare tidak dijawab 6 detik")
+                } else {
+                    self.log("[diag] 20/0 sebelum prepare tidak dijawab 6 detik; lanjut prepare 20/1 tetap.")
+                    self.sendPrepareWhenChannelFree(attempt: 1)
+                }
                 return
             }
             if message == "__result_timeout__" {
@@ -1078,6 +1132,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 if self.prepareAttempts < 2 {
                     self.log("[diag] Prepare 20/1 tidak dijawab 20 detik; coba sekali lagi (aman, belum ada byte file terkirim).")
                     self.sendPrepareWhenChannelFree(attempt: 2)
+                } else if self.installRefreshAllowed, let package = self.installPackage {
+                    self.installRefreshAllowed = false
+                    self.refreshSessionThenInstall(package, reason: "prepare 20/1 tidak dijawab 2 percobaan")
                 } else {
                     self.abortInstall("Watch tidak menjawab prepare install (20/1) setelah 2 percobaan. Screenshot log [diag] kirim ke Ben.")
                 }
@@ -1137,6 +1194,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func failOnQueue(_ message: String) {
+        pendingInstallAfterRefresh = nil
         teardownOnQueue()
         setPhase(.failed(message))
         log("Gagal: \(message)")
