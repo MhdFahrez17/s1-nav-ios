@@ -197,6 +197,36 @@ enum RPKCommands {
     // kirim saat sync (info sistem, display items, daftar watchface).
     static func systemInfo() -> Data { command(type: 2, subtype: 2) }
     static func displayItems() -> Data { command(type: 2, subtype: 29) }
+
+    /// Satu entri menu watch (Gadgetbridge xiaomi.proto):
+    /// DisplayItem{code=1, name=2, disabled=3, isSettings=4,
+    /// unknown5=5 (selalu 1), inMoreSection=6}.
+    struct DisplayItem {
+        var code: String
+        var name: String
+        var disabled: Bool
+        var isSettings: Bool
+        var unknown5: UInt64
+        var inMoreSection: Bool
+    }
+
+    /// SET display items 2/30 (Gadgetbridge CMD_DISPLAY_ITEMS_SET):
+    /// Command{2,30}.system(4).displayItems(10).displayItem(1)[]
+    static func setDisplayItems(_ items: [DisplayItem]) -> Data {
+        var list = PBWriter()
+        for item in items {
+            var entry = PBWriter()
+            entry.string(1, item.code)
+            entry.string(2, item.name)
+            if item.disabled { entry.varint(3, 1) }
+            if item.isSettings { entry.varint(4, 1) }
+            entry.varint(5, item.unknown5 == 0 ? 1 : item.unknown5)
+            if item.inMoreSection { entry.varint(6, 1) }
+            list.message(1, entry)
+        }
+        var system = PBWriter(); system.message(10, list)
+        return command(type: 2, subtype: 30, payloadField: 4, payload: system)
+    }
     static func listWatchfaces() -> Data { command(type: 4, subtype: 0) }
     static func setWatchface(id: String) -> Data {
         var wid = PBWriter(); wid.string(1, id)

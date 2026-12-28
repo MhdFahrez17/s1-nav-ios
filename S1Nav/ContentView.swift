@@ -748,8 +748,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.40)") {
-                    Text("0.2.40: tombol Refresh menu watch — kirim urutan sync stock (20/0, 2/2, 2/29, 4/0, 4/1, launch 20/4) buat mendaftarkan ulang ikon pihak ketiga. Tap Refresh dulu, tunggu selesai, cek menu bawah Settings.")
+                Section("Tes install app ke watch (0.2.41)") {
+                    Text("0.2.41: Refresh menu watch sekarang menulis ikon app pihak ketiga ke menu (display items 2/29 baca → 2/30 tulis, entri lama dipertahankan). Tap Refresh, tunggu selesai, cek menu bawah Settings. Tombol Buka di daftar bawah membuka app langsung dari iPhone.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
@@ -862,6 +862,9 @@ struct WatchAppsView: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
+                            Button("Buka") { ble.openWatchApp(app) }
+                                .buttonStyle(.bordered)
+                                .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                             if app.canRemove {
                                 Button("Hapus", role: .destructive) { appToDelete = app }
                                     .disabled(ble.isInstallingApp)

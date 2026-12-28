@@ -146,6 +146,11 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var listAppsReplied = true
     private var watchAppsInternal: [WatchApp] = []
     private var activeWatchfaceId: String?
+    // Display items (menu watch) terakhir dari 2/29 + flag: refresh
+    // berikutnya menulis ulang 2/30 menambahkan app pihak ketiga
+    // yang belum ada di menu.
+    private var displayItemsInternal: [RPKCommands.DisplayItem] = []
+    private var displaySetPending = false
     private var prepareAttempts = 0
     private var uploadVariant = 0
     private var expectedSliceLength: Int?
@@ -394,7 +399,22 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Buka satu app watch dari iPhone (20/4 launch) — jalan pintas
+    /// selama ikon menu belum balik.
+    func openWatchApp(_ app: WatchApp) {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                self?.publishInstallStatus("Connect + auth dulu, baru Buka \(app.name).")
+                return
+            }
+            self.log("→ Buka \(app.name) di watch (20/4 launch \(app.id))")
+            self.publishInstallStatus("Membuka \(app.name) di watch…")
+            self.sendCommand(RPKCommands.launchApp(package: app.id, sha: app.sha))
+        }
+    }
+
     private func refreshLauncherOnQueue(reason: String, launchApps: Bool) {
+        if launchApps { displaySetPending = true }
         log("→ Refresh menu watch (\(reason)): 20/0 → 2/2 → 2/29 → 4/0\(launchApps ? " → 4/1 → 20/4 launch" : "")…")
         publishInstallStatus("Refresh menu watch berjalan… cek menu di bawah Settings sesudahnya.")
         sendCommand(RPKCommands.listApps())
@@ -827,7 +847,17 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             handleInstallPrepareReply(command, raw: body)
         case (20, 2):
             handleInstallResult(command, raw: body)
-        case (2, 2), (2, 29), (4, 1), (20, 4):
+        case (2, 29):
+            handleDisplayItems(command, raw: body)
+        case (2, 30):
+            log("← [diag] SET display items 2/30 balasan raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))}")
+            publishInstallStatus("Menu watch ditulis ulang (2/30). Cek menu di bawah Settings — ikon Kalkulator/Maps muncul?")
+            bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.log("→ Verifikasi menu: 2/29 lagi")
+                self.sendCommand(RPKCommands.displayItems())
+            }
+        case (2, 2), (4, 1), (20, 4):
             log("← [diag] Refresh balasan \(type)/\(subtype) raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))}")
         case (4, 0):
             handleWatchfaceList(command, raw: body)
@@ -1112,6 +1142,60 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             installTimeout?.cancel()
             sendPrepareWhenChannelFree(attempt: 1)
         }
+    }
+
+    /// 2/29: system(4).displayItems(10).displayItem(1)[]
+    /// {code=1,name=2,disabled=3,isSettings=4,unknown5=5,inMore=6}.
+    /// Kalau refresh menunggu, tulis ulang 2/30: semua entri lama
+    /// dipertahankan persis (urutan Gadgetbridge: aktif dulu, lalu
+    /// disabled), app pihak ketiga yang belum ada di menu
+    /// ditambahkan aktif sesudah Settings. Batal kalau daftar
+    /// kosong / Settings tidak ketemu — jangan tebak-tulis.
+    private func handleDisplayItems(_ command: PBMessage, raw: Data) {
+        let list = command.message(4)?.message(10)
+        let entries = list?.blobsList[1] ?? []
+        var items: [RPKCommands.DisplayItem] = []
+        for rawEntry in entries {
+            guard let entry = PBMessage(rawEntry),
+                  let code = entry.blobs[1].flatMap({ String(data: $0, encoding: .utf8) }),
+                  !code.isEmpty else { continue }
+            items.append(RPKCommands.DisplayItem(
+                code: code,
+                name: entry.blobs[2].flatMap { String(data: $0, encoding: .utf8) } ?? code,
+                disabled: (entry.varints[3] ?? 0) != 0,
+                isSettings: (entry.varints[4] ?? 0) != 0,
+                unknown5: entry.varints[5] ?? 1,
+                inMoreSection: (entry.varints[6] ?? 0) != 0))
+        }
+        displayItemsInternal = items
+        log("← [diag] Display items 2/29 raw \(raw.count)B status100=\(command.varints[100].map { signed($0) } ?? "-"): \(items.count) entri [\(items.map { "\($0.code)\($0.disabled ? "(off)" : "")\($0.isSettings ? "(settings)" : "")\($0.inMoreSection ? "(more)" : "")" }.joined(separator: ", "))]")
+        guard displaySetPending else { return }
+        displaySetPending = false
+        let codes = Set(items.map(\.code))
+        let missing = watchAppsInternal.filter { !codes.contains($0.id) }
+        guard !items.isEmpty, items.contains(where: \.isSettings) else {
+            log("[diag] SET display items DIBATALKAN: daftar kosong / Settings tidak ada. Screenshot log ini.")
+            return
+        }
+        guard !missing.isEmpty else {
+            log("[diag] Semua app pihak ketiga sudah ada di display items — tidak perlu SET 2/30.")
+            return
+        }
+        var enabled = items.filter { !$0.disabled }
+        let disabled = items.filter(\.disabled)
+        let additions = missing.map {
+            RPKCommands.DisplayItem(code: $0.id, name: $0.name, disabled: false,
+                                    isSettings: false, unknown5: 1, inMoreSection: false)
+        }
+        if let settingsIndex = enabled.firstIndex(where: \.isSettings) {
+            enabled.insert(contentsOf: additions, at: settingsIndex + 1)
+        } else {
+            enabled.append(contentsOf: additions)
+        }
+        let newItems = enabled + disabled
+        log("→ SET display items 2/30: \(items.count) → \(newItems.count) entri, tambah [\(missing.map(\.id).joined(separator: ", "))]")
+        publishInstallStatus("Menulis ikon \(missing.map(\.name).joined(separator: ", ")) ke menu watch (2/30)…")
+        sendCommand(RPKCommands.setDisplayItems(newItems))
     }
 
     private func handleWatchfaceList(_ command: PBMessage, raw: Data) {
