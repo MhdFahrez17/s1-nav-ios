@@ -492,8 +492,16 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                     guard let self, self.mapsStreamToken == token,
                           self.phaseInternal == .authenticated else { return }
                     if let data = self.mapsStreamFrame?() {
+                        // 0.2.54: gilir 3 bentuk content 20/8 (plain JSON,
+                        // {"data":json} ala send watch, tanpa sha) — watch
+                        // unwrap semua; yang tembus bikin f naik/LIVE.
+                        let variant = n % 3
+                        let content: Data
+                        if variant == 1, let js = String(data: data, encoding: .utf8) {
+                            content = (try? JSONSerialization.data(withJSONObject: ["data": js])) ?? data
+                        } else { content = data }
                         self.sendCommand(RPKCommands.phoneMessage(
-                            package: app.id, sha: app.sha, content: data))
+                            package: app.id, sha: variant == 2 ? Data() : app.sha, content: content))
                         if n < 5 || n % 10 == 0 {
                             let snip = String(data: data, encoding: .utf8)?.prefix(90) ?? "?"
                             self.log("→ Frame live #\(n + 1) 20/8 \(data.count)B: \(snip)")

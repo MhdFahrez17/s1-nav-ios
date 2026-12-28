@@ -929,8 +929,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.54, Maps v23 + Music asli)") {
-                    Text("0.2.54 TES IKON: Install Music asli (paket katalog asli) lalu cek menu watch. Ikon Music muncul = paket kita yang salah; tidak muncul = jalur install/launcher. Maps v23: label r/f, Maps bergerak harus LIVE. Jangan hapus/reset.")
+                Section("Install app ke watch (0.2.54, Maps v23 + Kalendar)") {
+                    Text("IKON: sesudah install, sambungkan watch ke WiFi — ikon menu baru muncul (terbukti 28 Des). Maps v23 + Kalendar baru. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
@@ -958,11 +958,11 @@ struct WatchAppsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
-                    HStack {
-                        Label("Kalender", systemImage: "calendar")
-                        Spacer()
-                        Text("Segera").font(.caption).foregroundStyle(.secondary)
+                    Button("Install Kalendar ke watch", systemImage: "calendar") {
+                        ble.installBundledApp(resource: "S1Cal.rpk.b64", displayName: "Kalendar")
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Button("Pilih file .rpk dari Files…") { showRpkPicker = true }
                         .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Text("Belum terverifikasi di watch: hasil install (code 20/2) tampil di Status atas + log tab BLE. Screenshot itu kalau gagal.")
