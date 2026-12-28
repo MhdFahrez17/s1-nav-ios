@@ -748,8 +748,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.36)") {
-                    Text("0.2.36: upload install .rpk sekarang pakai slice = segment persis (4000), sama seperti musik yang berhasil — bukan segment-4 (3996) lagi. Tes Kalkulator dulu (kecil), kalau code 0 / muncul di watch baru Maps. Watch di charger, Connect + auth dulu di tab BLE langsung.")
+                Section("Tes install app ke watch (0.2.37)") {
+                    Text("0.2.37: Kalkulator + Maps .rpk dibangun ulang mengikuti format file asli dari katalog. Tes Kalkulator dulu (kecil), kalau code 0 / muncul di watch baru Maps. Watch di charger, Connect + auth dulu di tab BLE langsung.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Install Kalkulator ke watch (tes dulu)", systemImage: "plusminus") {
                         ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
