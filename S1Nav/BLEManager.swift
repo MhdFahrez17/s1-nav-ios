@@ -73,6 +73,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     /// watch terakhir (18/3, 18/10, 18/11, 22/0, 18/12) supaya
     /// screenshot saja cukup untuk diagnosis, tanpa log.
     @Published var musicDiagStatus: String?
+    @Published var watchSongs: [String] = []
     @Published var isInstallingApp = false
     /// EKSPERIMEN gate install: kalau true, auth confirm Connect+Tes
     /// berikutnya memperkenalkan diri sebagai Android (device_type=0)
@@ -1806,8 +1807,22 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             }
         } else {
             let list = media?.message(7)
-            let songs = list?.blobsList[1]?.count ?? 0
-            log("← Daftar lagu di watch: \(songs) lagu (halaman ini), total field2=\(list?.varints[2].map(String.init) ?? "-").")
+            let entries = list?.blobsList[1] ?? []
+            let songs = entries.count
+            // Nama lagu: entry 18/10 = submessage; ambil string
+            // terpanjang yang terbaca (judul/file) tiap entry.
+            var names: [String] = []
+            for e in entries {
+                if let sub = PBMessage(e) {
+                    let cands = sub.blobs.values.compactMap { String(data: $0, encoding: .utf8) }
+                        .filter { $0.count >= 2 && $0.unicodeScalars.allSatisfy { $0.value >= 32 } }
+                    if let best = cands.max(by: { $0.count < $1.count }) { names.append(best) }
+                }
+            }
+            if !names.isEmpty {
+                DispatchQueue.main.async { [weak self] in self?.watchSongs = names }
+            }
+            log("← Daftar lagu di watch: \(songs) lagu (halaman ini), total field2=\(list?.varints[2].map(String.init) ?? "-")\(names.isEmpty ? "" : ": " + names.joined(separator: ", ")).")
             let head = musicDiagProbe.components(separatedBy: ", 18/10").first ?? "18/3 —"
             musicDiagProbe = "\(head), 18/10 status100=\(status100) lagu=\(songs) total=\(list?.varints[2].map(String.init) ?? "-")"
             publishMusicDiag()

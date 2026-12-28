@@ -971,7 +971,7 @@ struct WatchAppsView: View {
                 Section("Musik ke watch") {
                     Text("Taruh watch di charger dulu sebelum upload musik, biar baterai tidak jadi alasan gagal di tengah jalan.")
                         .font(.footnote.bold()).foregroundStyle(.orange)
-                    Text("Upload MP3/WAV langsung ke watch (protokol stock: auto-probe 18/3+18/10, metadata 18/11 + Mass type 52). Kalau gagal, screenshot baris DIAG MUSIK kuning di Status atas — itu cukup.")
+                    Text("Langkah: 1) Connect+auth di tab BLE. 2) Pilih file MP3/WAV dari Files (m4a tidak bisa). 3) Upload musik ke watch, tunggu selesai. 4) Buka Music player di watch — kalau ikonnya belum ada, sambungkan watch ke WiFi dulu. Tombol Cek dukungan = lihat daftar lagu di watch.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if let diag = ble.musicDiagStatus {
                         Text(diag)
@@ -995,7 +995,11 @@ struct WatchAppsView: View {
                                 .font(.footnote).foregroundStyle(.orange)
                         }
                     }
-                    Button("Cek dukungan musik watch", systemImage: "music.note.list") {
+                    if !ble.watchSongs.isEmpty {
+                        Text("Lagu di watch: " + ble.watchSongs.joined(separator: ", "))
+                            .font(.footnote).foregroundStyle(.green)
+                    }
+                    Button("Cek dukungan + daftar lagu watch", systemImage: "music.note.list") {
                         ble.probeMusicSupport()
                     }
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
