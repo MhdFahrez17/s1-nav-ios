@@ -1047,10 +1047,21 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         case (20, 6):
             // Watch tanya status phone-app (app buka interconnect):
             // jawab CONNECTED 20/7 + kirim frame live langsung.
-            let basic = command.message(22)?.message(5)
-            let pkg = basic?.blobs[1].flatMap { String(data: $0, encoding: .utf8) } ?? "?"
-            log("← [diag] 20/6 watch tanya status phone-app \(pkg) raw \(body.count)B rpk{\(fieldSummary(command.message(22)))} — jawab CONNECTED 20/7.")
-            if let app = watchAppsInternal.first(where: { $0.id == pkg }) {
+            let rpkMsg = command.message(22)
+            var pkg = rpkMsg?.message(5)?.blobs[1].flatMap { String(data: $0, encoding: .utf8) } ?? "?"
+            if pkg == "?", let rpkMsg {
+                for f in rpkMsg.blobs.keys.sorted() {
+                    if let inner = rpkMsg.message(f),
+                       let cand = inner.blobs[1].flatMap({ String(data: $0, encoding: .utf8) }),
+                       cand.contains(".") { pkg = cand; break }
+                }
+            }
+            log("← [diag] 20/6 watch tanya status phone-app \(pkg) raw \(body.count)B rpk{\(fieldSummary(rpkMsg))} — jawab CONNECTED 20/7.")
+            // Fallback: Maps satu-satunya app interconnect kita; kalau
+            // pkg tidak terbaca/tidak cocok, tetap jawab untuk Maps
+            // supaya getApkStatus di watch tidak ERROR.
+            if let app = watchAppsInternal.first(where: { $0.id == pkg })
+                ?? watchAppsInternal.first(where: { $0.id == "com.fahrez.s1nav.maps" }) {
                 sendCommand(RPKCommands.syncPhoneAppStatus(package: app.id, sha: app.sha))
                 if let data = mapsStreamFrame?() {
                     sendCommand(RPKCommands.phoneMessage(package: app.id, sha: app.sha, content: data))
@@ -1259,6 +1270,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstalling(true)
         publishInstallProgress(0)
         publishInstallStatus("Menyiapkan install \(package.name) v\(package.versionCode) (\(package.data.count) byte)…")
+        log("Install \(package.name) v\(package.versionCode): identitas companion sesi = \(sessionDeviceType.logLabel). Tes ikon 0.2.53 = install Maps v22 saat identitas Android NYALA.")
         log("Install dimulai: notifikasi belokan ditahan sampai install selesai/gagal.")
         // Buang antrean perintah non-install (mis. notifikasi belokan
         // yang belum terkirim) supaya prepare jadi satu-satunya pesan.
