@@ -494,8 +494,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                     if let data = self.mapsStreamFrame?() {
                         self.sendCommand(RPKCommands.phoneMessage(
                             package: app.id, sha: app.sha, content: data))
-                        if n < 3 || n % 10 == 0 {
-                            self.log("→ Frame live #\(n + 1) ke Maps watch (20/8, \(data.count)B).")
+                        if n < 5 || n % 10 == 0 {
+                            let snip = String(data: data, encoding: .utf8)?.prefix(90) ?? "?"
+                            self.log("→ Frame live #\(n + 1) 20/8 \(data.count)B: \(snip)")
                         }
                     }
                     tick(n + 1)
@@ -1633,7 +1634,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         if code == 0 {
             publishInstallStatus("✅ \(name) terinstall di watch. Refresh menu otomatis…")
             bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.refreshLauncherOnQueue(reason: "sesudah install", launchApps: false)
+                guard let self else { return }
+                self.log("→ Verifikasi versi sesudah install: baca daftar 20/0 (harus Maps v20).")
+                self.sendCommand(RPKCommands.listApps())
+                self.refreshLauncherOnQueue(reason: "sesudah install", launchApps: false)
             }
         } else {
             publishInstallStatus("Install \(name) gagal di watch (code \(code.map(String.init) ?? "?"): 1 error, 2 verifikasi gagal). Kirim log ini ke Ben.")

@@ -304,7 +304,7 @@ struct NavigationTab: View {
         }
         watchSendStatus = ok
             ? "Maps bergerak di watch: streaming posisi live. Cek watch, harusnya peta jalan + LIVE."
-            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v19 di tab Aplikasi watch."
+            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v20 di tab Aplikasi watch."
     }
     private var satelliteSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -929,8 +929,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.50, Maps LIVE + ikon)") {
-                    Text("0.2.50: Install Maps v19, cek ikon di menu watch. Terus Maps bergerak di watch: harus LIVE + jalan asli posisimu + peta kelihatan bergerak. Jangan hapus app-nya, jangan reset.")
+                Section("Tes install app ke watch (0.2.51, Maps v20 diag)") {
+                    Text("0.2.51: Install Maps v20 (log prepare/hasil harus code 0), buka Maps: label kuning v20 f0 harus kelihatan + kotak kuning/merah. Maps bergerak: f naik + LIVE + jalan asli. Cek ikon menu. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
