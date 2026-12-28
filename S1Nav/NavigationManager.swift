@@ -2,14 +2,30 @@ import Foundation
 import MapKit
 import CoreLocation
 import Combine
+import AVFoundation
+
+/// Hasil pencarian gabungan OpenStreetMap (Photon) + Apple Maps.
+struct PlaceResult: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let address: String
+    let city: String?
+    let latitude: Double
+    let longitude: Double
+    let source: String
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+    static func == (a: PlaceResult, b: PlaceResult) -> Bool { a.id == b.id }
+}
 
 /// Navigasi sisi iPhone: cari tujuan (MapKit), hitung rute (MKDirections),
 /// ikuti posisi (CoreLocation) atau simulasi rute untuk tes di tempat.
 @MainActor
 final class NavigationManager: NSObject, ObservableObject {
     @Published var searchText = ""
-    @Published var searchResults: [MKMapItem] = []
-    @Published var searchSuggestions: [MKLocalSearchCompletion] = []
+    @Published var searchResults: [PlaceResult] = []
+    @Published var searchSuggestions: [PlaceResult] = []
     @Published var isSearching = false
     @Published var destinationName: String?
     @Published var steps: [NavStep] = []
@@ -25,6 +41,12 @@ final class NavigationManager: NSObject, ObservableObject {
     @Published var locationAuthorized = false
     @Published var destinationCoordinate: CLLocationCoordinate2D?
     @Published var routePolyline: MKPolyline?
+    /// Alternatif rute ala Google Maps: (jarak m, waktu detik, ringkasan jalan).
+    @Published var routeOptions: [(distance: Double, time: TimeInterval, summary: String)] = []
+    @Published var selectedRouteIndex = 0
+    @Published var voiceEnabled: Bool {
+        didSet { UserDefaults.standard.set(voiceEnabled, forKey: "voiceEnabled") }
+    }
     /// Jarak tersisa (meter) menuju manuver berikutnya, dari GPS
     /// atau tes pendekatan. Nil kalau belum ada data.
     @Published var distanceToManeuver: Double?
@@ -49,8 +71,11 @@ final class NavigationManager: NSObject, ObservableObject {
     weak var ble: BLEManager?
 
     private let locationManager = CLLocationManager()
-    private let searchCompleter = MKLocalSearchCompleter()
     private var route: MKRoute?
+    private var allRoutes: [MKRoute] = []
+    private var lastMode: TransportMode = .jalanKaki
+    private var lastRerouteAt: Date = .distantPast
+    private let speech = AVSpeechSynthesizer()
     private var simulationTimer: Timer?
     private var pendingFarDestination: String?
     /// Titik akhir tiap langkah (sejajar indeks dengan `steps` yang
@@ -67,11 +92,11 @@ final class NavigationManager: NSObject, ObservableObject {
         muteNotifications = defaults.bool(forKey: "muteNotifications")
         vibrateBeforeTurn = defaults.object(forKey: "vibrateBeforeTurn") == nil
             ? true : defaults.bool(forKey: "vibrateBeforeTurn")
+        voiceEnabled = defaults.object(forKey: "voiceEnabled") == nil
+            ? true : defaults.bool(forKey: "voiceEnabled")
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        searchCompleter.delegate = self
-        searchCompleter.resultTypes = [.pointOfInterest, .address]
     }
 
     var currentStep: NavStep? {
@@ -96,6 +121,7 @@ final class NavigationManager: NSObject, ObservableObject {
     func clearRoute() {
         stopNavigation()
         steps = []; stepEndCoordinates = []; route = nil; routePolyline = nil
+        allRoutes = []; routeOptions = []; selectedRouteIndex = 0
         destinationName = nil; destinationCoordinate = nil
         totalDistance = 0; expectedTravelTime = 0; currentStepIndex = 0
         distanceToManeuver = nil; lastNotificationTitle = nil
@@ -118,38 +144,30 @@ final class NavigationManager: NSObject, ObservableObject {
         if CLLocationManager.headingAvailable() {
             locationManager.startUpdatingHeading()
         }
-        updateCompleterRegion()
     }
 
-    private func updateCompleterRegion() {
-        if let loc = userLocation {
-            // Region sempit: saran nama tempat generik (mis. "Podomoro",
-            // "Alfamart") dibias ke kota pengguna, bukan kota lain.
-            searchCompleter.region = MKCoordinateRegion(
-                center: loc, latitudinalMeters: 15000, longitudinalMeters: 15000)
-        }
-    }
-
-    /// Saran saat mengetik, terbias region lokasi sekarang.
+    /// Saran saat mengetik dari Photon (OSM), dibias lokasi sekarang.
+    /// Apple Maps di Indonesia sering cuma mengembalikan tempat jauh
+    /// (mis. "podomoro" dari Bojongsoang -> Lampung 344 km), Photon
+    /// dengan lat/lon mengembalikan Podomoro Park Bandung di atas.
+    private var suggestionTask: Task<Void, Never>?
     func updateSearchSuggestions() {
         let q = searchText.trimmingCharacters(in: .whitespaces)
         startLocationUpdates()
-        updateCompleterRegion()
+        suggestionTask?.cancel()
         if q.count < 2 { searchSuggestions = []; return }
-        searchCompleter.queryFragment = q
+        suggestionTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self, !Task.isCancelled else { return }
+            let found = await self.photonSearch(query: q, limit: 6, bounded: true)
+            if !Task.isCancelled { self.searchSuggestions = found }
+        }
     }
 
-    func cityName(_ item: MKMapItem) -> String? {
-        item.placemark.locality ?? item.placemark.subAdministrativeArea
-            ?? item.placemark.administrativeArea
-    }
-
-    func distanceToUser(_ item: MKMapItem) -> Double? {
+    func distanceToUser(_ place: PlaceResult) -> Double? {
         guard let loc = userLocation else { return nil }
-        let here = CLLocation(latitude: loc.latitude, longitude: loc.longitude)
-        let there = CLLocation(latitude: item.placemark.coordinate.latitude,
-                               longitude: item.placemark.coordinate.longitude)
-        return here.distance(from: there)
+        return CLLocation(latitude: loc.latitude, longitude: loc.longitude)
+            .distance(from: CLLocation(latitude: place.latitude, longitude: place.longitude))
     }
 
     func search(queryOverride: String? = nil) async {
@@ -160,89 +178,134 @@ final class NavigationManager: NSObject, ObservableObject {
         isSearching = true
         defer { isSearching = false }
         startLocationUpdates()
-        // Tunggu lokasi sebentar: tanpa lokasi, MapKit bebas memilih
-        // kota mana pun — penyebab utama hasil "kejauhan".
         for _ in 0..<15 where userLocation == nil && locationAuthorized {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        updateCompleterRegion()
-        do {
-            // Pass 1 region sempit 15 km. Kalau kosong/semua jauh,
-            // pass 2 melebar 80 km (tujuan antar-kota tetap ketemu).
-            var items = try await localSearch(query: query, radiusMeters: 15000)
-            let nearEnough = items.contains { (distanceToUser($0) ?? .infinity) <= 30000 }
-            if items.isEmpty || (userLocation != nil && !nearEnough) {
-                let wider = try await localSearch(query: query, radiusMeters: 80000)
-                var seen = Set(items.map { "\($0.name ?? "")|\($0.placemark.coordinate.latitude),\($0.placemark.coordinate.longitude)" })
-                for item in wider {
-                    let key = "\(item.name ?? "")|\(item.placemark.coordinate.latitude),\(item.placemark.coordinate.longitude)"
-                    if seen.insert(key).inserted { items.append(item) }
-                }
-            }
-            searchResults = ranked(items, query: query)
-            if searchResults.isEmpty {
-                statusMessage = "Tidak ketemu di sekitar kamu. Coba tambah nama kota, mis. 'Podomoro Bandung'."
-            } else if userLocation == nil {
-                statusMessage = "Lokasi belum ketemu, hasil belum tentu dekat. Nyalakan izin lokasi, lalu cari lagi."
-            } else {
-                statusMessage = "Hasil terdekat di atas. Cek jarak + kotanya sebelum tap."
-            }
-        } catch {
-            statusMessage = "Pencarian gagal: \(error.localizedDescription)"
+        // OSM dulu (terbias + bounded sekitar pengguna), Apple sebagai
+        // pelengkap. Keduanya digabung, dedupe, urut jarak.
+        async let osmBounded = photonSearch(query: query, limit: 15, bounded: true)
+        async let apple = appleSearch(query: query)
+        var merged = await osmBounded + apple
+        if merged.isEmpty {
+            merged = await photonSearch(query: query, limit: 15, bounded: false)
+        }
+        searchResults = ranked(merged, query: query)
+        if searchResults.isEmpty {
+            statusMessage = "Tidak ketemu di sekitar kamu. Coba tambah nama kota, mis. 'Podomoro Bandung'."
+        } else if userLocation == nil {
+            statusMessage = "Lokasi belum ketemu, hasil belum tentu dekat. Nyalakan izin lokasi, lalu cari lagi."
+        } else {
+            statusMessage = "Hasil terdekat di atas (OpenStreetMap + Apple Maps)."
         }
     }
 
-    private func localSearch(query: String, radiusMeters: Double) async throws -> [MKMapItem] {
+    private struct PhotonResponse: Decodable {
+        struct Feature: Decodable {
+            struct Properties: Decodable {
+                let osm_id: Int?
+                let name: String?
+                let street: String?
+                let district: String?
+                let city: String?
+                let county: String?
+                let state: String?
+                let country: String?
+            }
+            struct Geometry: Decodable { let coordinates: [Double] }
+            let properties: Properties
+            let geometry: Geometry
+        }
+        let features: [Feature]
+    }
+
+    private func photonSearch(query: String, limit: Int, bounded: Bool) async -> [PlaceResult] {
+        var components = URLComponents(string: "https://photon.komoot.io/api/")!
+        var items = [URLQueryItem(name: "q", value: query),
+                     URLQueryItem(name: "limit", value: String(limit))]
+        if let loc = userLocation {
+            items.append(URLQueryItem(name: "lat", value: String(loc.latitude)))
+            items.append(URLQueryItem(name: "lon", value: String(loc.longitude)))
+            if bounded {
+                // Kotak ~±55 km di sekitar pengguna: hasil kota lain
+                // yang jauh tidak ikut masuk sama sekali.
+                let bbox = "\(loc.longitude - 0.55),\(loc.latitude - 0.5),"
+                    + "\(loc.longitude + 0.55),\(loc.latitude + 0.5)"
+                items.append(URLQueryItem(name: "bbox", value: bbox))
+            }
+        }
+        components.queryItems = items
+        guard let url = components.url else { return [] }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.setValue("S1Nav/0.2.34 (iOS; pencarian tempat)", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(PhotonResponse.self, from: data)
+        else { return [] }
+        return decoded.features.compactMap { feature in
+            guard feature.geometry.coordinates.count == 2,
+                  let name = feature.properties.name, !name.isEmpty else { return nil }
+            let p = feature.properties
+            let address = [p.street, p.district, p.city, p.county, p.state]
+                .compactMap { $0 }.filter { !$0.isEmpty }
+                .joined(separator: ", ")
+            return PlaceResult(
+                id: "osm-\(p.osm_id ?? Int(feature.geometry.coordinates[0] * 1e6))-\(name)",
+                name: name, address: address,
+                city: p.city ?? p.county,
+                latitude: feature.geometry.coordinates[1],
+                longitude: feature.geometry.coordinates[0],
+                source: "OSM")
+        }
+    }
+
+    private func appleSearch(query: String) async -> [PlaceResult] {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
         request.resultTypes = [.pointOfInterest, .address]
         if let loc = userLocation {
             request.region = MKCoordinateRegion(center: loc,
-                latitudinalMeters: radiusMeters, longitudinalMeters: radiusMeters)
+                latitudinalMeters: 80000, longitudinalMeters: 80000)
         }
-        return try await MKLocalSearch(request: request).start().mapItems
+        guard let items = try? await MKLocalSearch(request: request).start().mapItems
+        else { return [] }
+        return items.map { item in
+            PlaceResult(
+                id: "apple-\(item.name ?? "")-\(item.placemark.coordinate.latitude),\(item.placemark.coordinate.longitude)",
+                name: item.name ?? "Tanpa nama",
+                address: item.placemark.title ?? "",
+                city: item.placemark.locality ?? item.placemark.subAdministrativeArea,
+                latitude: item.placemark.coordinate.latitude,
+                longitude: item.placemark.coordinate.longitude,
+                source: "Apple")
+        }
     }
 
-    /// Urutkan: bucket jarak dulu (dekat menang), nama persis menang
-    /// di bucket yang sama. Buang hasil sangat jauh kalau ada yang
-    /// dekat, kecuali namanya persis sama dengan yang dicari.
-    private func ranked(_ items: [MKMapItem], query: String) -> [MKMapItem] {
-        let q = query.lowercased()
-        func exact(_ item: MKMapItem) -> Bool {
-            (item.name ?? "").lowercased() == q
-        }
-        func bucket(_ d: Double) -> Int {
-            switch d {
-            case ..<2000: return 0
-            case ..<10000: return 1
-            case ..<30000: return 2
-            case ..<100000: return 3
-            default: return 4
+    /// Dedupe (nama sama + <200 m = tempat yang sama), buang yang
+    /// sangat jauh kalau ada yang dekat, urut jarak terdekat.
+    private func ranked(_ places: [PlaceResult], query: String) -> [PlaceResult] {
+        var unique: [PlaceResult] = []
+        for place in places {
+            let duplicate = unique.contains { existing in
+                existing.name.lowercased() == place.name.lowercased()
+                    && CLLocation(latitude: existing.latitude, longitude: existing.longitude)
+                        .distance(from: CLLocation(latitude: place.latitude,
+                                                   longitude: place.longitude)) < 200
             }
+            if !duplicate { unique.append(place) }
         }
-        var pool = items
         if userLocation != nil {
-            let hasNear = pool.contains { (distanceToUser($0) ?? .infinity) <= 30000 }
-            let hasMid = pool.contains { (distanceToUser($0) ?? .infinity) <= 100000 }
+            let hasNear = unique.contains { (distanceToUser($0) ?? .infinity) <= 30000 }
             if hasNear {
-                pool = pool.filter { exact($0) || (distanceToUser($0) ?? .infinity) <= 100000 }
-            } else if hasMid {
-                pool = pool.filter { exact($0) || (distanceToUser($0) ?? .infinity) <= 300000 }
+                unique = unique.filter { (distanceToUser($0) ?? .infinity) <= 100000 }
             }
-            pool.sort {
-                let da = distanceToUser($0) ?? .infinity
-                let db = distanceToUser($1) ?? .infinity
-                if bucket(da) != bucket(db) { return bucket(da) < bucket(db) }
-                if exact($0) != exact($1) { return exact($0) }
-                return da < db
-            }
+            unique.sort { (distanceToUser($0) ?? .infinity) < (distanceToUser($1) ?? .infinity) }
         }
-        return Array(pool.prefix(10))
+        return Array(unique.prefix(12))
     }
 
     // MARK: - Rute
 
-    func calculateRoute(to item: MKMapItem, mode: TransportMode) async {
+    func calculateRoute(to item: PlaceResult, mode: TransportMode) async {
         // Peringatan tujuan yang tidak masuk akal jauhnya untuk mode ini;
         // tap hasil yang sama sekali lagi untuk tetap lanjut.
         if let distance = distanceToUser(item) {
@@ -252,7 +315,7 @@ final class NavigationManager: NSObject, ObservableObject {
             case .sepeda: limit = 100_000
             case .mobil: limit = 600_000
             }
-            let key = "\(item.name ?? "")|\(item.placemark.coordinate.latitude),\(item.placemark.coordinate.longitude)|\(mode.rawValue)"
+            let key = "\(item.name)|\(item.latitude),\(item.longitude)|\(mode.rawValue)"
             if distance > limit, pendingFarDestination != key {
                 pendingFarDestination = key
                 statusMessage = "⚠️ Tujuan ini \(formatDistance(distance)) dari kamu untuk mode \(mode.rawValue) — mungkin kota yang salah. Cek alamatnya; tap sekali lagi kalau memang itu tujuannya."
@@ -260,42 +323,89 @@ final class NavigationManager: NSObject, ObservableObject {
             }
         }
         pendingFarDestination = nil
-        destinationName = item.name ?? "Tujuan"
-        destinationCoordinate = item.placemark.coordinate
+        destinationName = item.name
+        destinationCoordinate = item.coordinate
         let request = MKDirections.Request()
         request.source = MKMapItem.forCurrentLocation()
-        request.destination = item
+        request.destination = MKMapItem(placemark: MKPlacemark(coordinate: item.coordinate))
         request.transportType = mode.mkType
+        request.requestsAlternateRoutes = true
+        lastMode = mode
         do {
             let response = try await MKDirections(request: request).calculate()
             guard let route = response.routes.first else {
                 statusMessage = "Rute tidak ditemukan untuk mode \(mode.rawValue)."
                 return
             }
-            self.route = route
-            routePolyline = route.polyline
-            totalDistance = route.distance
-            expectedTravelTime = route.expectedTravelTime
-            // Langkah pertama MKDirections biasanya kosong ("mulai"), saring.
-            // steps + titik akhir dibangun dari daftar saringan yang sama
-            // supaya indeksnya sejajar (dulu GPS memakai route.steps
-            // mentah, indeksnya bisa geser dari steps).
-            let routeSteps = route.steps.filter { !$0.instructions.isEmpty }
-            steps = routeSteps.map { NavStep(instruction: $0.instructions,
-                                             distanceMeters: $0.distance,
-                                             notice: $0.notice) }
-            stepEndCoordinates = routeSteps.map { step in
-                guard step.polyline.pointCount > 0 else { return step.polyline.coordinate }
-                return step.polyline.points()[step.polyline.pointCount - 1].coordinate
+            allRoutes = response.routes
+            routeOptions = response.routes.map { r in
+                (distance: r.distance, time: r.expectedTravelTime,
+                 summary: r.name.isEmpty ? "Rute" : "via \(r.name)")
             }
-            currentStepIndex = 0
-            navPolicy.reset()
-            distanceToManeuver = nil
-            statusMessage = "Rute siap: \(formatDistance(totalDistance)), " +
-                "\(Int(expectedTravelTime / 60)) menit, \(steps.count) langkah."
+            selectedRouteIndex = 0
+            applyRoute(route)
         } catch {
             statusMessage = "Hitung rute gagal: \(error.localizedDescription)"
         }
+    }
+
+    private func applyRoute(_ route: MKRoute) {
+        self.route = route
+        routePolyline = route.polyline
+        totalDistance = route.distance
+        expectedTravelTime = route.expectedTravelTime
+        let routeSteps = route.steps.filter { !$0.instructions.isEmpty }
+        steps = routeSteps.map { NavStep(instruction: $0.instructions,
+                                         distanceMeters: $0.distance,
+                                         notice: $0.notice) }
+        stepEndCoordinates = routeSteps.map { step in
+            guard step.polyline.pointCount > 0 else { return step.polyline.coordinate }
+            return step.polyline.points()[step.polyline.pointCount - 1].coordinate
+        }
+        currentStepIndex = 0
+        navPolicy.reset()
+        distanceToManeuver = nil
+        statusMessage = "Rute siap: \(formatDistance(totalDistance)), " +
+            "\(Int(expectedTravelTime / 60)) menit, \(steps.count) langkah" +
+            (routeOptions.count > 1 ? ", \(routeOptions.count) alternatif." : ".")
+    }
+
+    /// Pilih alternatif rute (kartu di bawah peta, ala Google Maps).
+    func selectRoute(_ index: Int) {
+        guard allRoutes.indices.contains(index), index != selectedRouteIndex else { return }
+        selectedRouteIndex = index
+        applyRoute(allRoutes[index])
+    }
+
+    /// Reroute otomatis kalau posisi menyimpang >80 m dari garis rute.
+    private func rerouteIfOffRoute(_ loc: CLLocation) {
+        guard isNavigating, !isSimulating,
+              let destination = destinationCoordinate,
+              Date().timeIntervalSince(lastRerouteAt) > 20,
+              let polyline = routePolyline, polyline.pointCount > 1 else { return }
+        var nearest = Double.greatestFiniteMagnitude
+        let points = polyline.points()
+        for i in 0..<polyline.pointCount {
+            let c = points[i].coordinate
+            nearest = min(nearest, loc.distance(from: CLLocation(latitude: c.latitude, longitude: c.longitude)))
+            if nearest <= 80 { return }
+        }
+        lastRerouteAt = Date()
+        statusMessage = "Kamu keluar rute, menghitung ulang…"
+        let place = PlaceResult(id: "reroute", name: destinationName ?? "Tujuan",
+                                address: "", city: nil,
+                                latitude: destination.latitude,
+                                longitude: destination.longitude, source: "reroute")
+        pendingFarDestination = "reroute|\(destination.latitude),\(destination.longitude)|\(lastMode.rawValue)"
+        Task { await calculateRoute(to: place, mode: lastMode) }
+    }
+
+    private func speak(_ text: String) {
+        guard voiceEnabled else { return }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "id-ID")
+        utterance.rate = 0.52
+        speech.speak(utterance)
     }
 
     // MARK: - Jalan / simulasi
@@ -413,6 +523,9 @@ final class NavigationManager: NSObject, ObservableObject {
             remainingMeters: remainingOverride ?? remainingDistance,
             urgent: urgent)
         lastNotificationTitle = formatted.title
+        if isNavigating {
+            speak("\(formatDistance(distanceMeters)) lagi, \(step.instruction)")
+        }
         if ble?.sendTurnNotification(title: formatted.title, body: formatted.body) == true {
             statusMessage = urgent
                 ? "⚠️ \(formatted.title) — sebentar lagi, watch harus getar."
@@ -500,12 +613,12 @@ extension NavigationManager: CLLocationManagerDelegate {
         guard let loc = locations.last else { return }
         Task { @MainActor in
             self.userLocation = loc.coordinate
-            self.updateCompleterRegion()
             self.locationAccuracy = loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil
             // Jarak tersisa menuju akhir langkah saat ini = hitung
             // mundur ke manuver berikutnya. Umpankan ke kebijakan
             // bucket (notifikasi hanya saat bucket mengecil), dan
             // maju langkah kalau sudah dekat titik akhirnya.
+            self.rerouteIfOffRoute(loc)
             guard self.isNavigating, !self.isSimulating,
                   self.stepEndCoordinates.indices.contains(self.currentStepIndex)
             else { return }
@@ -537,16 +650,5 @@ extension NavigationManager: CLLocationManagerDelegate {
                 self.statusMessage = "Izin lokasi ditolak. Aktifkan di Pengaturan iPhone > S1 Nav > Lokasi."
             }
         }
-    }
-}
-
-extension NavigationManager: MKLocalSearchCompleterDelegate {
-    nonisolated func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
-        let results = Array(completer.results.prefix(6))
-        Task { @MainActor in self.searchSuggestions = results }
-    }
-    nonisolated func completer(_ completer: MKLocalSearchCompleter,
-                               didFailWithError error: Error) {
-        Task { @MainActor in self.searchSuggestions = [] }
     }
 }
