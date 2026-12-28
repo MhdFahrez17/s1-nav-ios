@@ -929,8 +929,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.52, Maps v21 div-map)") {
-                    Text("0.2.52: Install Maps v21, buka Maps: jalan putih/kuning harus kelihatan + bergerak, label v21. Maps bergerak: f naik + LIVE + jalan asli. Cek ikon menu. Jangan hapus/reset.")
+                Section("Tes install app ke watch (0.2.54, Maps v23 + Music asli)") {
+                    Text("0.2.54 TES IKON: Install Music asli (paket katalog asli) lalu cek menu watch. Ikon Music muncul = paket kita yang salah; tidak muncul = jalur install/launcher. Maps v23: label r/f, Maps bergerak harus LIVE. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
@@ -945,6 +945,11 @@ struct WatchAppsView: View {
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Button("Install Kalkulator ke watch (tes dulu)", systemImage: "plusminus") {
                         ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    Button("Install Music asli (tes ikon)", systemImage: "music.note") {
+                        ble.installBundledApp(resource: "MusicReal.rpk.b64", displayName: "Music asli (tes ikon)")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)

@@ -1029,7 +1029,16 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             }
         case (2, 41):
             log("← [diag] 2/41 set app layout balasan raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") system{\(fieldSummary(command.message(4)))}")
-            publishInstallStatus("App layout di-set (2/41). Cek menu watch di bawah Settings — ikon Kalkulator/Maps muncul?")
+            if installStage == .waitPrepare, prepareAttempts == 0 {
+                installTimeout?.cancel()
+                log("→ [stage 0/4] Layout 0 ter-set, lanjut prepare 20/1 (urutan stock).")
+                bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard let self, self.installStage == .waitPrepare, self.prepareAttempts == 0 else { return }
+                    self.sendPrepareWhenChannelFree(attempt: 1)
+                }
+            } else {
+                publishInstallStatus("App layout di-set (2/41). Cek menu watch — ikon muncul?")
+            }
         case (2, 30):
             log("← [diag] SET display items 2/30 balasan raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))}")
             publishInstallStatus("Menu watch ditulis ulang (2/30). Cek menu di bawah Settings — ikon Kalkulator/Maps muncul?")
@@ -1366,8 +1375,13 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         watchAppsInternal = apps
         DispatchQueue.main.async { [weak self] in self?.watchApps = apps }
         if installStage == .waitPrepare, prepareAttempts == 0 {
+            // Urutan stock Pad persis: 20/0 -> 2/31 -> 2/41 layout 0
+            // -> baru prepare 20/1. Handler 2/41 memicu prepare.
             installTimeout?.cancel()
-            sendPrepareWhenChannelFree(attempt: 1)
+            pendingAppLayout = 0
+            log("→ [stage 0/4] Stock sequence: 2/31 get layout, lalu 2/41 set layout 0 sebelum prepare…")
+            sendCommand(RPKCommands.getAppLayout())
+            armInstallTimeout(seconds: 6, message: "__layout_before_prepare__")
         }
     }
 
@@ -1644,13 +1658,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstalling(false)
         publishInstallProgress(code == 0 ? 1 : nil)
         if code == 0 {
-            publishInstallStatus("✅ \(name) terinstall di watch. Refresh menu otomatis…")
-            bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
-                guard let self else { return }
-                self.log("→ Verifikasi versi sesudah install: baca daftar 20/0 (harus Maps v20).")
-                self.sendCommand(RPKCommands.listApps())
-                self.refreshLauncherOnQueue(reason: "sesudah install", launchApps: false)
-            }
+            publishInstallStatus("✅ \(name) terinstall. Cek ikon di menu watch sekarang (fotoin).")
+            // Stock Pad: sesudah 20/2 code 0 TIDAK ada paket keluar.
+            // Refresh/20/0 sesudah install dicabut (0.2.54 tes ikon).
         } else {
             publishInstallStatus("Install \(name) gagal di watch (code \(code.map(String.init) ?? "?"): 1 error, 2 verifikasi gagal). Kirim log ini ke Ben.")
         }
@@ -1826,6 +1836,11 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                     self.log("[diag] 20/0 sebelum prepare tidak dijawab 6 detik; lanjut prepare 20/1 tetap.")
                     self.sendPrepareWhenChannelFree(attempt: 1)
                 }
+                return
+            }
+            if message == "__layout_before_prepare__" {
+                self.log("[diag] 2/31/2/41 sebelum prepare tidak dijawab 6 detik; lanjut prepare 20/1 tetap.")
+                self.sendPrepareWhenChannelFree(attempt: 1)
                 return
             }
             if message == "__result_timeout__" {
