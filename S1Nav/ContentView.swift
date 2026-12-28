@@ -919,7 +919,7 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.46)") {
+                Section("Tes install app ke watch (0.2.46, Maps bergerak)") {
                     Text("0.2.46: Maps watch v17 petanya BERGERAK (scroll) + stream posisi live dari tombol Maps bergerak di watch, tanpa notifikasi pesan. Install Maps v17 dulu, connect+auth, lalu tap tombol itu di Navigasi. Refresh menu sekalian coba sync permission/status buat ikon. Jangan hapus app-nya.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
