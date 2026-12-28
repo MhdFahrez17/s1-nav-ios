@@ -278,23 +278,30 @@ struct NavigationTab: View {
             case .uTurnLeft, .uTurnRight: turnNow = "uturn"
             default: turnNow = "straight"
             }
+            // Frame 0.2.49: semua numerik (bukan string; "4,2" locale
+            // bisa bikin parseFloat watch salah) + alias distM/etaMin/
+            // remainKm. Watch v18 unwrap byte-array/nested + guard NaN.
+            let distM = max(0, Int((nav.distanceToManeuver ?? st?.distanceMeters ?? 0).rounded()))
+            let etaMin = max(0, Int((nav.remainingTravelTime / 60).rounded()))
+            let remainKm = max(0, (nav.remainingDistance / 1000 * 10).rounded() / 10)
+            let headingDeg = Int(nav.userHeading ?? 0)
             let obj: [String: Any] = [
                 "live": 1,
-                "lat": String(format: "%.6f", l.latitude),
-                "lon": String(format: "%.6f", l.longitude),
+                "lat": (l.latitude * 1_000_000).rounded() / 1_000_000,
+                "lon": (l.longitude * 1_000_000).rounded() / 1_000_000,
                 "street": String((st?.instruction ?? "Posisi kamu").prefix(40)),
-                "dist": Int((nav.distanceToManeuver ?? st?.distanceMeters ?? 0).rounded()),
+                "dist": distM, "distM": distM,
                 "turn": turnNow,
-                "eta": Int((nav.remainingTravelTime / 60).rounded()),
-                "remain": String(format: "%.1f", nav.remainingDistance / 1000),
-                "heading": Int(nav.userHeading ?? 0),
+                "eta": etaMin, "etaMin": etaMin,
+                "remain": remainKm, "remainKm": remainKm,
+                "heading": headingDeg,
                 "speed": 3,
             ]
             return try? JSONSerialization.data(withJSONObject: obj)
         }
         watchSendStatus = ok
             ? "Maps bergerak di watch: streaming posisi live. Cek watch, harusnya peta jalan + LIVE."
-            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v17 di tab Aplikasi watch."
+            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v18 di tab Aplikasi watch."
     }
     private var satelliteSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -919,8 +926,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.48, layout kotak/list)") {
-                    Text("0.2.48: tes layout menu menu — tap Layout list, cek ikon Kalkulator/Maps di menu watch; lalu Layout kotak, cek lagi. Maps v17 bergerak tetap ada. Jangan hapus app-nya.")
+                Section("Tes install app ke watch (0.2.49, Maps LIVE + ikon)") {
+                    Text("0.2.49: Install Maps v18 (manifest ikon dibenerin), cek ikon di menu watch. Terus Maps bergerak di watch: harus LIVE + jalan/jarak asli, bukan NaN. Jangan hapus app-nya, jangan reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()

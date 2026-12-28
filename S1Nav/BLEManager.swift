@@ -557,17 +557,12 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         log("→ Refresh menu watch (\(reason)): 20/0 → 2/2 → 2/29 → 4/0\(launchApps ? " → 4/1 → 20/4 launch" : "")…")
         publishInstallStatus("Refresh menu watch berjalan… cek menu di bawah Settings sesudahnya.")
         sendCommand(RPKCommands.listApps())
-        // Lever ikon 0.2.46: sync permission 20/5 + status connected
-        // 20/7 tiap app pihak ketiga (hipotesis launcher), lalu 20/0.
-        for (i, app) in watchAppsInternal.enumerated() {
-            bleQueue.asyncAfter(deadline: .now() + 0.4 + Double(i) * 0.4) { [weak self] in
-                guard let self, self.phaseInternal == .authenticated,
-                      self.installStage == .idle else { return }
-                self.log("→ Refresh ikon: 20/5 permission + 20/7 status \(app.name)")
-                self.sendCommand(RPKCommands.syncPermissionInfo(package: app.id, sha: app.sha))
-                self.sendCommand(RPKCommands.syncPhoneAppStatus(package: app.id, sha: app.sha))
-            }
-        }
+        // Lever ikon 0.2.49 (belum terbukti): Refresh TIDAK lagi
+        // kirim 20/5 permission + 20/7 status tiap app. Stock Pad
+        // tidak kirim keduanya sesudah install dan ikon katalog
+        // muncul; status CONNECTED blanket mungkin bikin launcher
+        // anggap app ini app pendamping HP dan sembunyikan ikon.
+        // 20/7 tetap dijawab saat watch tanya 20/6 / stream Maps.
         let steps: [(Double, () -> Data, String)] = [
             (1, { RPKCommands.systemInfo() }, "2/2 info sistem"),
             (2, { RPKCommands.displayItems() }, "2/29 display items"),
