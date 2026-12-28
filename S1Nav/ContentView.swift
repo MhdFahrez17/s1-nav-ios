@@ -919,11 +919,17 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.46, Maps bergerak)") {
-                    Text("0.2.46: Maps watch v17 petanya BERGERAK (scroll) + stream posisi live dari tombol Maps bergerak di watch, tanpa notifikasi pesan. Install Maps v17 dulu, connect+auth, lalu tap tombol itu di Navigasi. Refresh menu sekalian coba sync permission/status buat ikon. Jangan hapus app-nya.")
+                Section("Tes install app ke watch (0.2.48, layout kotak/list)") {
+                    Text("0.2.48: tes layout menu — tap Layout list, cek ikon Kalkulator/Maps di menu watch; lalu Layout kotak, cek lagi. Maps v17 bergerak tetap ada. Jangan hapus app-nya.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    HStack {
+                        Button("Layout kotak", systemImage: "square.grid.2x2") { ble.setWatchAppLayout(0) }
+                        Button("Layout list", systemImage: "list.bullet") { ble.setWatchAppLayout(1) }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)

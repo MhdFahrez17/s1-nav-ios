@@ -151,6 +151,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     // yang belum ada di menu.
     private var displayItemsInternal: [RPKCommands.DisplayItem] = []
     private var displaySetPending = false
+    private var pendingAppLayout: UInt64?
     private var prepareAttempts = 0
     private var uploadVariant = 0
     private var expectedSliceLength: Int?
@@ -407,6 +408,21 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
             self.refreshLauncherOnQueue(reason: "manual", launchApps: false)
+        }
+    }
+
+    /// Layout menu watch: 0=kotak-kotak (grid), 1=list (kata Fahrez,
+    /// Mi Fitness punya 2 type). Get 2/31 dulu, handler set 2/41.
+    func setWatchAppLayout(_ layout: UInt64) {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                self?.publishInstallStatus("Connect + auth dulu, baru ganti layout.")
+                return
+            }
+            self.pendingAppLayout = layout
+            self.log("→ Layout \(layout == 0 ? "kotak" : "list") (\(layout)): get 2/31 dulu…")
+            self.publishInstallStatus("Mengganti layout menu ke \(layout == 0 ? "kotak-kotak" : "list")…")
+            self.sendCommand(RPKCommands.getAppLayout())
         }
     }
 
@@ -996,15 +1012,22 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         case (2, 29):
             handleDisplayItems(command, raw: body)
         case (2, 31):
-            // Balasan get app layout: cari field pesan di system(4),
-            // echo field itu ke set 2/41 layout 0 (ala stock Pad).
+            // Balasan get app layout: system field 18 blob 2B,
+            // inner varint1 = layout sekarang (0 kotak / 1 list).
             let system = command.message(4)
-            log("← [diag] 2/31 app layout raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") system{\(fieldSummary(system))}")
+            var current: UInt64?
             if let system {
                 for field in system.blobs.keys.sorted() {
-                    if let inner = system.message(field) {
-                        log("→ [diag] 2/41 set app layout 0 via system field \(field) inner{\(fieldSummary(inner))}")
-                        sendCommand(RPKCommands.setAppLayout(systemField: field))
+                    if let inner = system.message(field), let v = inner.varints[1] { current = v }
+                }
+            }
+            log("← [diag] 2/31 app layout raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") system{\(fieldSummary(system))} layout sekarang=\(current.map { "\($0) (\($0 == 0 ? "kotak" : "list"))" } ?? "?")")
+            if let target = pendingAppLayout {
+                pendingAppLayout = nil
+                if let system {
+                    for field in system.blobs.keys.sorted() where system.message(field) != nil {
+                        log("→ [diag] 2/41 set app layout \(target) (\(target == 0 ? "kotak" : "list")) via system field \(field)")
+                        sendCommand(RPKCommands.setAppLayout(systemField: field, layout: target))
                     }
                 }
             }
