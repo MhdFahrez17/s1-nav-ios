@@ -176,6 +176,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var lastWatchReplyAt = Date.distantPast
     private var lastDevice: DiscoveredDevice?
     private var pendingInstallAfterRefresh: RPKPackage?
+    // Diag launch 20/4 (0.2.45): Kalkulator+Maps sama-sama tidak
+    // kebuka walau tadi bisa — catat umur auth + balasan terakhir
+    // sebelum launch, balasan/status 20/4, dan auto re-auth sekali
+    // kalau sesi basi / 20/4 tidak dijawab.
+    private var authenticatedAt = Date.distantPast
+    private var pendingLaunchAfterRefresh: WatchApp?
+    private var launchToken = 0
+    private var launchAwaiting: (app: WatchApp, sentAt: Date, token: Int, retried: Bool)?
     private var installRefreshAllowed = true
     // True selama install berjalan: notifikasi belokan ditahan supaya
     // prepare/upload jadi satu-satunya pesan dalam penerbangan.
@@ -400,16 +408,79 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     /// Buka satu app watch dari iPhone (20/4 launch) — jalan pintas
-    /// selama ikon menu belum balik.
+    /// selama ikon menu belum balik. Diag 0.2.45: log keadaan auth
+    /// sebelum launch; sesi basi (balasan watch terakhir >45 detik)
+    /// -> reconnect + auth ulang otomatis lalu launch dilanjutkan.
     func openWatchApp(_ app: WatchApp) {
         bleQueue.async { [weak self] in
             guard let self, self.phaseInternal == .authenticated else {
                 self?.publishInstallStatus("Connect + auth dulu, baru Buka \(app.name).")
                 return
             }
-            self.log("→ Buka \(app.name) di watch (20/4 launch \(app.id))")
-            self.publishInstallStatus("Membuka \(app.name) di watch…")
-            self.sendCommand(RPKCommands.launchApp(package: app.id, sha: app.sha))
+            let replyAge = Int(Date().timeIntervalSince(self.lastWatchReplyAt))
+            if replyAge > 45 {
+                self.log("[diag] Buka \(app.name): sesi basi (balasan watch terakhir \(replyAge) detik lalu, auth \(Int(Date().timeIntervalSince(self.authenticatedAt))) detik lalu). Reconnect + auth ulang otomatis, launch dilanjutkan sesudahnya.")
+                self.refreshSessionThenLaunch(app, reason: "balasan terakhir \(replyAge) detik lalu")
+                return
+            }
+            self.launchOnQueue(app, retried: false)
+        }
+    }
+
+
+    /// Buka Maps watch sambil kirim data posisi/jalan asli sebagai
+    /// parameter URI launch (live=1&lat=..&street=..). Return false
+    /// kalau belum auth / Maps belum ada di daftar terinstall.
+    /// Catatan jujur: gambar satelit ke app watch butuh interconnect
+    /// type 23 yang belum terbukti di S1; ini data aslinya dulu.
+    @discardableResult
+    func openMapsWithLiveQuery(_ query: String) -> Bool {
+        var found = false
+        bleQueue.sync {
+            guard phaseInternal == .authenticated,
+                  let app = watchAppsInternal.first(where: { $0.id == "com.fahrez.s1nav.maps" })
+            else { return }
+            found = true
+            log("→ Kirim posisi asli ke Maps watch (launch + parameter live).")
+            launchOnQueue(app, retried: false, query: query)
+        }
+        return found
+    }
+
+    private func launchOnQueue(_ app: WatchApp, retried: Bool, query: String = "") {
+        launchToken += 1
+        let token = launchToken
+        launchAwaiting = (app, Date(), token, retried)
+        log("→ [diag] Buka \(app.name) v\(app.versionCode) (20/4 launch \(app.id), sha \(app.sha.count)B, auth \(Int(Date().timeIntervalSince(authenticatedAt))) detik lalu, balasan watch terakhir \(Int(Date().timeIntervalSince(lastWatchReplyAt))) detik lalu, channel sibuk=\(channels[Self.v1Write]?.isBusy == true)\(retried ? ", retry sesudah re-auth" : ""))")
+        publishInstallStatus("Membuka \(app.name) di watch…")
+        sendCommand(RPKCommands.launchApp(package: app.id, sha: app.sha, query: query))
+        bleQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, let awaiting = self.launchAwaiting,
+                  awaiting.token == token else { return }
+            self.launchAwaiting = nil
+            // Tanpa balasan 20/4 bukan otomatis sesi basi (Kalkulator
+            // terbukti kebuka di sesi yang sama 28 Des) — cukup catat,
+            // jangan reconnect yang mengotori tes.
+            self.log("← [diag] 20/4 launch \(app.name) TIDAK dijawab watch dalam 5 detik\(retried ? " (sesudah re-auth)" : ""). Kalau app lain kebuka di sesi ini, masalahnya di app \(app.name) sendiri — screenshot log [diag] kirim ke Ben.")
+            self.publishInstallStatus("\(app.name) tidak menjawab launch 20/4 dalam 5 detik. Cek layar watch; screenshot log kirim ke Ben.")
+        }
+    }
+
+    /// Reconnect + auth ulang sekali, lalu launch dilanjutkan
+    /// otomatis (pendingLaunchAfterRefresh di auth sukses).
+    private func refreshSessionThenLaunch(_ app: WatchApp, reason: String) {
+        guard let device = lastDevice else {
+            log("[diag] Sesi basi (\(reason)) dan perangkat tidak dikenal untuk reconnect. Lepas channel, Connect + Tes, lalu Buka lagi.")
+            publishInstallStatus("Sesi basi. Lepas channel, Connect + Tes, lalu Buka \(app.name) lagi.")
+            return
+        }
+        pendingLaunchAfterRefresh = app
+        pendingAfterAuth = []
+        teardownOnQueue()
+        publishInstallStatus("Sesi basi, reconnect + auth ulang otomatis…")
+        bleQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.pendingLaunchAfterRefresh != nil else { return }
+            self.connectOnQueue(device)
         }
     }
 
@@ -626,6 +697,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         bleQueue.async { [weak self] in
             guard let self else { return }
             self.pendingInstallAfterRefresh = nil
+            self.pendingLaunchAfterRefresh = nil
+            self.launchAwaiting = nil
             self.teardownOnQueue()
             self.setPhase(.idle)
             self.log("Channel dilepas. Mi Fitness bisa connect/sync lagi.")
@@ -812,6 +885,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             connectWatchdog?.cancel()
             for uuid in Array(channels.keys) { channels[uuid]?.authenticated() }
             setAuthenticatedFlag(true)
+            authenticatedAt = Date()
             setPhase(.authenticated)
             if keyIndex < candidateKeys.count {
                 KeychainStore.promoteAuthKey(candidateKeys[keyIndex])
@@ -841,6 +915,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                     self?.beginInstall(resume, allowRefresh: false)
                 }
             }
+            if let launchApp = pendingLaunchAfterRefresh {
+                pendingLaunchAfterRefresh = nil
+                log("[diag] Sesi segar, lanjut Buka \(launchApp.name) otomatis.")
+                bleQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, self.phaseInternal == .authenticated else { return }
+                    self.launchOnQueue(launchApp, retried: true)
+                }
+            }
         case (20, 0):
             handleAppList(command, raw: body)
         case (20, 1):
@@ -857,7 +939,13 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.log("→ Verifikasi menu: 2/29 lagi")
                 self.sendCommand(RPKCommands.displayItems())
             }
-        case (2, 2), (4, 1), (20, 4):
+        case (20, 4):
+            let elapsed = launchAwaiting.map { String(format: "%.1f", Date().timeIntervalSince($0.sentAt)) } ?? "-"
+            let name = launchAwaiting?.app.name ?? "?"
+            launchAwaiting = nil
+            log("← [diag] Balasan launch 20/4 \(name) sesudah \(elapsed) detik: raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))} rpk{\(fieldSummary(command.message(22)))}")
+            publishInstallStatus("Watch menjawab launch \(name) (20/4 status100=\(command.varints[100].map { signed($0) } ?? "-")). Cek layar watch.")
+        case (2, 2), (4, 1):
             log("← [diag] Refresh balasan \(type)/\(subtype) raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))}")
         case (4, 0):
             handleWatchfaceList(command, raw: body)
@@ -937,7 +1025,11 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
             if accepted {
-                logThrottled("ack", "← \(uuid.uuidString) ack diterima")
+                if launchAwaiting != nil {
+                    log("← [diag] \(uuid.uuidString) ack launch diterima watch")
+                } else {
+                    logThrottled("ack", "← \(uuid.uuidString) ack diterima")
+                }
             } else {
                 log("← \(uuid.uuidString) pesan ditolak watch")
             }
@@ -1681,6 +1773,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func failOnQueue(_ message: String) {
         pendingInstallAfterRefresh = nil
+        pendingLaunchAfterRefresh = nil
+        launchAwaiting = nil
         teardownOnQueue()
         setPhase(.failed(message))
         log("Gagal: \(message)")

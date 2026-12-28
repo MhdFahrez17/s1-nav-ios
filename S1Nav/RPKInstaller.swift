@@ -236,10 +236,10 @@ enum RPKCommands {
     }
     /// Launch 20/4 (AstroBox): rpk(22).launch_info(6).
     /// {basic_info=1{package=1, sha=2}, uri=2}
-    static func launchApp(package: String, sha: Data) -> Data {
+    static func launchApp(package: String, sha: Data, query: String = "") -> Data {
         var basic = PBWriter(); basic.string(1, package); basic.bytes(2, sha)
         var launch = PBWriter(); launch.message(1, basic)
-        launch.string(2, "hap://app/\(package)/Demo")
+        launch.string(2, "hap://app/\(package)/Demo" + (query.isEmpty ? "" : "?\(query)"))
         var rpk = PBWriter(); rpk.message(6, launch)
         return command(type: 20, subtype: 4, payloadField: 22, payload: rpk)
     }

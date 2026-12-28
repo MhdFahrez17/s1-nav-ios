@@ -29,6 +29,10 @@ struct NavigationTab: View {
     @State private var camera: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var followUser = true
     @State private var sheetHeight: CGFloat = 300
+    @AppStorage("mapStyle") private var mapStyleRaw = "hybrid"
+    @State private var satelliteSnapshot: UIImage?
+    @State private var snapshotStatus = ""
+    @State private var watchSendStatus = ""
     @FocusState private var searchFocused: Bool
 
     private let categories: [(String, String)] = [
@@ -116,7 +120,7 @@ struct NavigationTab: View {
                     UserAnnotation()
                 }
             }
-            .mapStyle(.standard(elevation: .flat, pointsOfInterest: .all))
+            .mapStyle(currentMapStyle)
             .mapControls { MapCompass(); MapScaleView() }
             // Long-press di mana saja = jatuhkan pin + reverse geocode.
             .gesture(
@@ -149,6 +153,7 @@ struct NavigationTab: View {
                     followUser.toggle()
                     if followUser { recenter() }
                 }
+                roundButton(mapStyleIcon, tint: .blue) { cycleMapStyle() }
                 roundButton("map", tint: .gray) {
                     followUser = false
                     fitRoute()
@@ -158,6 +163,149 @@ struct NavigationTab: View {
             .padding(.trailing, 12)
             .padding(.bottom, sheetHeight + 16)
         }
+    }
+
+
+    private var currentMapStyle: MapStyle {
+        switch mapStyleRaw {
+        case "satellite": return .imagery(elevation: .flat)
+        case "standard": return .standard(elevation: .flat, pointsOfInterest: .all)
+        default: return .hybrid(elevation: .flat, pointsOfInterest: .all)
+        }
+    }
+    private var mapStyleIcon: String {
+        mapStyleRaw == "standard" ? "map.fill" : "globe.asia.australia.fill"
+    }
+    private var mapStyleLabel: String {
+        switch mapStyleRaw {
+        case "satellite": return "Satelit"
+        case "standard": return "Peta biasa"
+        default: return "Satelit + label jalan"
+        }
+    }
+    private func cycleMapStyle() {
+        // hybrid (satelit+label) -> satellite murni -> standard -> hybrid
+        switch mapStyleRaw {
+        case "hybrid": mapStyleRaw = "satellite"
+        case "satellite": mapStyleRaw = "standard"
+        default: mapStyleRaw = "hybrid"
+        }
+        followUser = true
+        recenter()
+    }
+    /// Snapshot satelit asli (MapKit) terpusat di posisi GPS sekarang,
+    /// panah posisi digambar di tengah. Ini gambar yang nanti dikirim
+    /// ke watch begitu jalur gambar interconnect terbukti.
+    private func captureSatelliteSnapshot() {
+        guard let loc = nav.userLocation else {
+            snapshotStatus = "Posisi GPS belum ketemu bro."
+            return
+        }
+        snapshotStatus = "Mengambil gambar satelit posisimu…"
+        let options = MKMapSnapshotter.Options()
+        options.region = MKCoordinateRegion(center: loc, latitudinalMeters: 600, longitudinalMeters: 600)
+        options.size = CGSize(width: 466, height: 466)
+        options.mapType = .hybrid
+        options.showsBuildings = false
+        MKMapSnapshotter(options: options).start { snapshot, error in
+            DispatchQueue.main.async {
+                guard let snapshot, error == nil else {
+                    snapshotStatus = "Gagal ambil satelit: \(error?.localizedDescription ?? "tidak diketahui")"
+                    return
+                }
+                let img = snapshot.image
+                let renderer = UIGraphicsImageRenderer(size: img.size)
+                satelliteSnapshot = renderer.image { ctx in
+                    img.draw(at: .zero)
+                    let c = snapshot.point(for: loc)
+                    let r: CGFloat = 26
+                    ctx.cgContext.setFillColor(UIColor.systemBlue.withAlphaComponent(0.25).cgColor)
+                    ctx.cgContext.fillEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+                    ctx.cgContext.setFillColor(UIColor.systemBlue.cgColor)
+                    ctx.cgContext.setStrokeColor(UIColor.white.cgColor)
+                    ctx.cgContext.setLineWidth(4)
+                    let d: CGFloat = 13
+                    ctx.cgContext.fillEllipse(in: CGRect(x: c.x - d, y: c.y - d, width: d * 2, height: d * 2))
+                    ctx.cgContext.strokeEllipse(in: CGRect(x: c.x - d, y: c.y - d, width: d * 2, height: d * 2))
+                }
+                let kb = (satelliteSnapshot?.jpegData(compressionQuality: 0.6)?.count ?? 0) / 1024
+                snapshotStatus = "Satelit posisimu siap (\(kb) KB JPEG). Gambar ke watch: jalur interconnect belum terbukti, jadi yang terkirim sekarang data posisi/jalan asli."
+            }
+        }
+    }
+    /// Kirim posisi + jalan + belokan ASLI ke watch: launch Maps
+    /// dengan parameter di URI + notifikasi posisi. Bukan demo.
+    private func sendPositionToWatch() {
+        guard let loc = nav.userLocation else {
+            watchSendStatus = "Posisi GPS belum ketemu bro."
+            return
+        }
+        let step = nav.currentStep
+        let street = step?.instruction ?? "Posisi kamu sekarang"
+        let dist = Int((nav.distanceToManeuver ?? step?.distanceMeters ?? 0).rounded())
+        let turn: String
+        switch step?.maneuver {
+        case .left, .slightLeft, .sharpLeft: turn = "left"
+        case .right, .slightRight, .sharpRight: turn = "right"
+        case .uTurnLeft, .uTurnRight: turn = "uturn"
+        default: turn = "straight"
+        }
+        let eta = Int((nav.remainingTravelTime / 60).rounded())
+        let remain = String(format: "%.1f", nav.remainingDistance / 1000)
+        let heading = Int(nav.userHeading ?? 0)
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "live", value: "1"),
+            URLQueryItem(name: "lat", value: String(format: "%.6f", loc.latitude)),
+            URLQueryItem(name: "lon", value: String(format: "%.6f", loc.longitude)),
+            URLQueryItem(name: "street", value: String(street.prefix(40))),
+            URLQueryItem(name: "dist", value: String(dist)),
+            URLQueryItem(name: "turn", value: turn),
+            URLQueryItem(name: "eta", value: String(eta)),
+            URLQueryItem(name: "remain", value: remain),
+            URLQueryItem(name: "heading", value: String(heading)),
+        ]
+        let query = comps.percentEncodedQuery ?? ""
+        let ok = ble.openMapsWithLiveQuery(query)
+        _ = ble.sendTurnNotification(
+            title: "Posisi kamu",
+            body: "\(String(format: "%.5f, %.5f", loc.latitude, loc.longitude))\n\(street)")
+        watchSendStatus = ok
+            ? "Posisi asli terkirim, Maps watch dibuka. Cek watch: harusnya LIVE + jalanmu, bukan demo."
+            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v16 di tab Aplikasi watch."
+    }
+    private var satelliteSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Tampilan: \(mapStyleLabel)", systemImage: "globe.asia.australia.fill")
+                    .font(.subheadline.bold()).foregroundStyle(.black)
+                Spacer()
+                Button("Ganti") { cycleMapStyle() }.font(.subheadline)
+            }
+            Text("Tombol globe di kanan peta juga buat ganti Satelit+label / Satelit / Peta biasa. Titik biru = kamu.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button { captureSatelliteSnapshot() } label: {
+                    Label("Foto satelit posisiku", systemImage: "camera.fill")
+                }.buttonStyle(.bordered)
+                Button { sendPositionToWatch() } label: {
+                    Label("Kirim posisi ke watch", systemImage: "applewatch")
+                }.buttonStyle(.borderedProminent).tint(.blue)
+            }
+            if let img = satelliteSnapshot {
+                Image(uiImage: img).resizable().scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay(Circle().stroke(.white, lineWidth: 2).frame(width: 18, height: 18))
+            }
+            if !snapshotStatus.isEmpty {
+                Text(snapshotStatus).font(.caption).foregroundStyle(.secondary)
+            }
+            if !watchSendStatus.isEmpty {
+                Text(watchSendStatus).font(.caption.bold()).foregroundStyle(.blue)
+            }
+        }
+        .padding(12)
+        .background(Color.gray.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func roundButton(_ icon: String, tint: Color,
@@ -300,6 +448,7 @@ struct NavigationTab: View {
                         Text(locationStatus)
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    satelliteSection
                     if !nav.steps.isEmpty {
                         stepsSection
                     }
@@ -748,8 +897,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.43)") {
-                    Text("0.2.43: Maps UI baru v14 (peta/banner/ETA lebih jelas), prepare install kini kirim nama app, Refresh tidak lagi membuka app. Install Maps, cek ikon menu, lalu Buka Maps buat lihat UI baru. Jangan hapus app-nya.")
+                Section("Tes install app ke watch (0.2.45)") {
+                    Text("0.2.45: satelit di tab Navigasi (tombol globe) + Maps watch v16 baca posisi/jalan asli dari tombol Kirim posisi ke watch. Install Maps v16 dulu, lalu di Navigasi tap Kirim posisi ke watch. Jangan hapus app-nya.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
