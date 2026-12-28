@@ -1138,7 +1138,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 let fallbackChunk = expectedSliceLength ?? (installFileType == 52 ? 4096 : 4000)
                 log("[diag] 22/0 status100=1 (NOT_SUPPORT) — fallback stock: langsung upload chunk 0055, segmentLength=\(fallbackChunk).")
                 startUpload(fileData: fileData, chunkSize: fallbackChunk,
-                            exactSegment: installFileType == 52)
+                            exactSegment: installFileType == 52 || installFileType == 64)
                 return
             }
             if installFileType == 64, uploadVariant < 4, let package = installPackage {
@@ -1170,12 +1170,14 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         startUpload(fileData: fileData, chunkSize: chunkSize ?? expectedSliceLength ?? (installFileType == 52 ? 4096 : 2048),
-                    exactSegment: installFileType == 52)
+                    exactSegment: installFileType == 52 || installFileType == 64)
     }
 
-    /// `exactSegment` hanya untuk MUSIK (0.2.32): payload slice =
-    /// segmentLength persis. Jalur .rpk/watchface TIDAK berubah
-    /// (slice = size-4 seperti sebelumnya; install app diparkir).
+    /// `exactSegment` untuk MUSIK (0.2.32, terbukti code 0) dan
+    /// sejak 0.2.36 juga install .rpk (type 64): payload slice =
+    /// segmentLength persis (mis. 4000), bukan segment-4 (3996)
+    /// yang jadi tersangka gagal install. Watchface (type 16)
+    /// TIDAK berubah (slice = size-4) biar satu variabel saja.
     private func startUpload(fileData: Data, chunkSize size: Int,
                              exactSegment: Bool = false) {
         guard size > 16 else {
@@ -1183,8 +1185,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         let buffer = RPKPackage.massBuffer(fileType: installFileType, data: fileData)
-        // Musik: slice = segment persis (part = 4B header total/
-        // index u16LE 1-based + payload segment). RPK: size-4 lama.
+        // Musik + .rpk: slice = segment persis (part = 4B header
+        // total/index u16LE 1-based + payload segment).
+        // Watchface: size-4 lama.
         let sliceSize = exactSegment ? size : size - 4
         let total = (buffer.count + sliceSize - 1) / sliceSize
         guard total <= 65535 else {
@@ -1201,7 +1204,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         uploadIndex = 0
         installStage = .uploading
         publishInstallStatus("Mengupload \(installPackage?.name ?? installFileName ?? "file"): \(total) potongan…")
-        log("→ [stage 3/4] Upload Mass buffer \(buffer.count) byte (header 22B + file + crc32) dalam \(total) potongan payload slice \(sliceSize)B\(exactSegment ? " (=segment musik, part=4B header+payload)" : "") ke 0055…")
+        log("→ [stage 3/4] Upload Mass buffer \(buffer.count) byte (header 22B + file + crc32) dalam \(total) potongan payload slice \(sliceSize)B\(exactSegment ? " (=segment persis, part=4B header+payload)" : " (=segment-4)") ke 0055…")
         if installFileType == 52 {
             musicDiagParts = "seg=\(sliceSize) parts 0/\(total)"
             publishMusicDiag()

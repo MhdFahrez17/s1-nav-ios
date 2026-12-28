@@ -748,16 +748,18 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Eksperimen install app (parkir)") {
-                    Text("Install app ke watch lagi diparkir — fokus 0.2.35: notifikasi navigasi + musik. Tombol di bawah cuma eksperimen lama, tidak usah dipakai.")
+                Section("Tes install app ke watch (0.2.36)") {
+                    Text("0.2.36: upload install .rpk sekarang pakai slice = segment persis (4000), sama seperti musik yang berhasil — bukan segment-4 (3996) lagi. Tes Kalkulator dulu (kecil), kalau code 0 / muncul di watch baru Maps. Watch di charger, Connect + auth dulu di tab BLE langsung.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Button("Install Maps ke Watch S1 (parkir)", systemImage: "map.fill") {
-                        ble.installBundledApp(resource: "S1NavMaps.rpk.b64", displayName: "S1 Nav Maps")
-                    }
-                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
-                    Button("Install Kalkulator ke watch (tes kecil, opsional)", systemImage: "plusminus") {
+                    Button("Install Kalkulator ke watch (tes dulu)", systemImage: "plusminus") {
                         ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
+                    Button("Install Maps ke Watch S1", systemImage: "map.fill") {
+                        ble.installBundledApp(resource: "S1NavMaps.rpk.b64", displayName: "S1 Nav Maps")
+                    }
+                    .buttonStyle(.borderedProminent)
                     .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     HStack {
                         Label("Kalender", systemImage: "calendar")
@@ -766,7 +768,7 @@ struct WatchAppsView: View {
                     }
                     Button("Pilih file .rpk dari Files…") { showRpkPicker = true }
                         .disabled(!ble.isAuthenticated || ble.isInstallingApp)
-                    Text("Parkir: jangan install Maps/Kalkulator dulu. Fokus tes notifikasi << KIRI dan upload musik (watch di charger).")
+                    Text("Belum terverifikasi di watch: hasil install (code 20/2) tampil di Status atas + log tab BLE. Screenshot itu kalau gagal.")
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 Section("Musik ke watch") {
