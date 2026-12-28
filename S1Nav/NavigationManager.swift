@@ -242,7 +242,7 @@ final class NavigationManager: NSObject, ObservableObject {
         components.queryItems = items
         guard let url = components.url else { return [] }
         var request = URLRequest(url: url, timeoutInterval: 10)
-        request.setValue("S1Nav/0.2.37 (iOS; pencarian tempat)", forHTTPHeaderField: "User-Agent")
+        request.setValue("S1Nav/0.2.38 (iOS; pencarian tempat)", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(PhotonResponse.self, from: data)
