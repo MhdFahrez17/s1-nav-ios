@@ -748,9 +748,14 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.39)") {
-                    Text("0.2.39: ID paket baru (Kalkulator s1calc2, Maps maps2) karena ikon lama tidak balik setelah hapus+install ulang. Install Kalkulator dulu, cek menu watch, lalu Maps. Yang lama (v11/v13) boleh dihapus setelahnya. Watch di charger, Connect + auth dulu.")
+                Section("Tes install app ke watch (0.2.40)") {
+                    Text("0.2.40: tombol Refresh menu watch — kirim urutan sync stock (20/0, 2/2, 2/29, 4/0, 4/1, launch 20/4) buat mendaftarkan ulang ikon pihak ketiga. Tap Refresh dulu, tunggu selesai, cek menu bawah Settings.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Button("Refresh menu watch", systemImage: "arrow.clockwise") {
+                        ble.refreshWatchMenu()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated || ble.isInstallingApp)
                     Button("Install Kalkulator ke watch (tes dulu)", systemImage: "plusminus") {
                         ble.installBundledApp(resource: "S1Calc.rpk.b64", displayName: "Kalkulator")
                     }

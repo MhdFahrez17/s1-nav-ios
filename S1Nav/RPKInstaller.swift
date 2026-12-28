@@ -193,6 +193,26 @@ enum RPKCommands {
         return command(type: 4, subtype: 4, payloadField: 6, payload: watchface)
     }
 
+    // Refresh launcher: perintah read-only yang stock/Gadgetbridge
+    // kirim saat sync (info sistem, display items, daftar watchface).
+    static func systemInfo() -> Data { command(type: 2, subtype: 2) }
+    static func displayItems() -> Data { command(type: 2, subtype: 29) }
+    static func listWatchfaces() -> Data { command(type: 4, subtype: 0) }
+    static func setWatchface(id: String) -> Data {
+        var wid = PBWriter(); wid.string(1, id)
+        var face = PBWriter(); face.message(2, wid)
+        return command(type: 4, subtype: 1, payloadField: 6, payload: face)
+    }
+    /// Launch 20/4 (AstroBox): rpk(22).launch_info(6).
+    /// {basic_info=1{package=1, sha=2}, uri=2}
+    static func launchApp(package: String, sha: Data) -> Data {
+        var basic = PBWriter(); basic.string(1, package); basic.bytes(2, sha)
+        var launch = PBWriter(); launch.message(1, basic)
+        launch.string(2, "hap://app/\(package)/Demo")
+        var rpk = PBWriter(); rpk.message(6, launch)
+        return command(type: 20, subtype: 4, payloadField: 22, payload: rpk)
+    }
+
     static func deleteApp(package: String, sha: Data) -> Data {
         var del = PBWriter()
         del.string(1, package)

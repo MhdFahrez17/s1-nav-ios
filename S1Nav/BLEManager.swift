@@ -144,6 +144,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var uploadIndex = 0
     private var installTimeout: DispatchWorkItem?
     private var listAppsReplied = true
+    private var watchAppsInternal: [WatchApp] = []
+    private var activeWatchfaceId: String?
     private var prepareAttempts = 0
     private var uploadVariant = 0
     private var expectedSliceLength: Int?
@@ -374,6 +376,65 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Refresh menu watch: urutan sync ala stock — daftar app
+    /// 20/0, info sistem 2/2, display items 2/29, daftar
+    /// watchface 4/0, set watchface aktif lagi 4/1, lalu launch
+    /// 20/4 tiap app pihak ketiga (mendaftarkan ulang launcher).
+    func refreshWatchMenu() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                self?.publishInstallStatus("Connect + auth dulu, baru Refresh menu watch.")
+                return
+            }
+            guard self.installStage == .idle else {
+                self.publishInstallStatus("Install lain sedang berjalan, tunggu selesai.")
+                return
+            }
+            self.refreshLauncherOnQueue(reason: "manual", launchApps: true)
+        }
+    }
+
+    private func refreshLauncherOnQueue(reason: String, launchApps: Bool) {
+        log("→ Refresh menu watch (\(reason)): 20/0 → 2/2 → 2/29 → 4/0\(launchApps ? " → 4/1 → 20/4 launch" : "")…")
+        publishInstallStatus("Refresh menu watch berjalan… cek menu di bawah Settings sesudahnya.")
+        sendCommand(RPKCommands.listApps())
+        let steps: [(Double, () -> Data, String)] = [
+            (1, { RPKCommands.systemInfo() }, "2/2 info sistem"),
+            (2, { RPKCommands.displayItems() }, "2/29 display items"),
+            (3, { RPKCommands.listWatchfaces() }, "4/0 daftar watchface"),
+        ]
+        for (delay, make, label) in steps {
+            bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated, self.installStage == .idle else { return }
+                self.log("→ Refresh: \(label)")
+                self.sendCommand(make())
+            }
+        }
+        guard launchApps else { return }
+        bleQueue.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.phaseInternal == .authenticated, self.installStage == .idle else { return }
+            if let faceId = self.activeWatchfaceId {
+                self.log("→ Refresh: 4/1 set watchface aktif lagi (id \(faceId))")
+                self.sendCommand(RPKCommands.setWatchface(id: faceId))
+            } else {
+                self.log("[diag] Refresh: watchface aktif belum terbaca dari 4/0, 4/1 dilewati.")
+            }
+            for (i, app) in self.watchAppsInternal.enumerated() {
+                self.bleQueue.asyncAfter(deadline: .now() + Double(i + 1) * 2) { [weak self] in
+                    guard let self, self.phaseInternal == .authenticated, self.installStage == .idle else { return }
+                    self.log("→ Refresh: 20/4 launch \(app.name) (\(app.id))")
+                    self.sendCommand(RPKCommands.launchApp(package: app.id, sha: app.sha))
+                }
+            }
+            let doneDelay = Double(self.watchAppsInternal.count + 1) * 2 + 1
+            self.bleQueue.asyncAfter(deadline: .now() + doneDelay) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.sendCommand(RPKCommands.listApps())
+                self.publishInstallStatus("Refresh menu selesai. Cek menu watch di bawah Settings — ikon Kalkulator/Maps/Music muncul? Screenshot log [diag] kalau belum.")
+            }
+        }
+    }
+
     func installBundledApp(resource: String, displayName: String) {
         bleQueue.async { [weak self] in
             guard let self else { return }
@@ -535,7 +596,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.sendCommand(RPKCommands.deleteApp(package: app.id, sha: app.sha))
             self.bleQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self, self.phaseInternal == .authenticated else { return }
-                self.sendCommand(RPKCommands.listApps())
+                self.refreshLauncherOnQueue(reason: "sesudah hapus", launchApps: false)
             }
         }
     }
@@ -766,6 +827,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             handleInstallPrepareReply(command, raw: body)
         case (20, 2):
             handleInstallResult(command, raw: body)
+        case (2, 2), (2, 29), (4, 1), (20, 4):
+            log("← [diag] Refresh balasan \(type)/\(subtype) raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))}")
+        case (4, 0):
+            handleWatchfaceList(command, raw: body)
         case (20, 3):
             log("← Balasan hapus aplikasi diterima.")
             publishInstallStatus("Aplikasi terhapus (cek daftar).")
@@ -1041,11 +1106,26 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstallStatus(apps.isEmpty
             ? "0 aplikasi pihak ketiga terinstall di watch. Normal — Maps belum terinstall, lanjut Install Maps."
             : "Daftar aplikasi terbaca: \(apps.count) aplikasi pihak ketiga.")
+        watchAppsInternal = apps
         DispatchQueue.main.async { [weak self] in self?.watchApps = apps }
         if installStage == .waitPrepare, prepareAttempts == 0 {
             installTimeout?.cancel()
             sendPrepareWhenChannelFree(attempt: 1)
         }
+    }
+
+    private func handleWatchfaceList(_ command: PBMessage, raw: Data) {
+        let face = command.message(6)
+        log("← [diag] Daftar watchface 4/0 raw \(raw.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") face{\(fieldSummary(face))} list{\(fieldSummary(face?.message(1)))}")
+        // watchface(6).watchfaceList(1).watchface(1)[] {id=1,name=2,active=3}
+        let entries = face?.message(1)?.blobsList[1] ?? face?.blobsList[1] ?? []
+        for rawEntry in entries {
+            guard let entry = PBMessage(rawEntry),
+                  let id = entry.blobs[1].flatMap({ String(data: $0, encoding: .utf8) })
+            else { continue }
+            if (entry.varints[3] ?? 0) != 0 { activeWatchfaceId = id }
+        }
+        log("[diag] Watchface aktif terbaca: \(activeWatchfaceId ?? "tidak ada") (\(entries.count) entri).")
     }
 
     /// Ringkasan field protobuf untuk log diagnostik (tanpa isi blob:
@@ -1253,8 +1333,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstalling(false)
         publishInstallProgress(code == 0 ? 1 : nil)
         if code == 0 {
-            publishInstallStatus("✅ \(name) terinstall di watch. Buka dari menu aplikasi watch.")
-            sendCommand(RPKCommands.listApps())
+            publishInstallStatus("✅ \(name) terinstall di watch. Refresh menu otomatis…")
+            bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.refreshLauncherOnQueue(reason: "sesudah install", launchApps: true)
+            }
         } else {
             publishInstallStatus("Install \(name) gagal di watch (code \(code.map(String.init) ?? "?"): 1 error, 2 verifikasi gagal). Kirim log ini ke Ben.")
         }
