@@ -929,8 +929,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.51, Maps v20 diag)") {
-                    Text("0.2.51: Install Maps v20 (log prepare/hasil harus code 0), buka Maps: label kuning v20 f0 harus kelihatan + kotak kuning/merah. Maps bergerak: f naik + LIVE + jalan asli. Cek ikon menu. Jangan hapus/reset.")
+                Section("Tes install app ke watch (0.2.52, Maps v21 div-map)") {
+                    Text("0.2.52: Install Maps v21, buka Maps: jalan putih/kuning harus kelihatan + bergerak, label v21. Maps bergerak: f naik + LIVE + jalan asli. Cek ikon menu. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
