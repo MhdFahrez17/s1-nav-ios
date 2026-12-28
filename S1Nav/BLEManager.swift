@@ -1138,7 +1138,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 let fallbackChunk = expectedSliceLength ?? (installFileType == 52 ? 4096 : 4000)
                 log("[diag] 22/0 status100=1 (NOT_SUPPORT) — fallback stock: langsung upload chunk 0055, segmentLength=\(fallbackChunk).")
                 startUpload(fileData: fileData, chunkSize: fallbackChunk,
-                            exactSegment: installFileType == 52 || installFileType == 64)
+                            exactSegment: installFileType == 52 || installFileType == 64 || installFileType == 16)
                 return
             }
             if installFileType == 64, uploadVariant < 4, let package = installPackage {
@@ -1170,14 +1170,15 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         startUpload(fileData: fileData, chunkSize: chunkSize ?? expectedSliceLength ?? (installFileType == 52 ? 4096 : 2048),
-                    exactSegment: installFileType == 52 || installFileType == 64)
+                    exactSegment: installFileType == 52 || installFileType == 64 || installFileType == 16)
     }
 
     /// `exactSegment` untuk MUSIK (0.2.32, terbukti code 0) dan
     /// sejak 0.2.36 juga install .rpk (type 64): payload slice =
     /// segmentLength persis (mis. 4000), bukan segment-4 (3996)
     /// yang jadi tersangka gagal install. Watchface (type 16)
-    /// TIDAK berubah (slice = size-4) biar satu variabel saja.
+    /// Watchface (type 16) sejak 0.2.38 juga exact segment
+    /// (4000), sama seperti musik/.rpk; sebelumnya 3996.
     private func startUpload(fileData: Data, chunkSize size: Int,
                              exactSegment: Bool = false) {
         guard size > 16 else {
@@ -1185,9 +1186,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         let buffer = RPKPackage.massBuffer(fileType: installFileType, data: fileData)
-        // Musik + .rpk: slice = segment persis (part = 4B header
-        // total/index u16LE 1-based + payload segment).
-        // Watchface: size-4 lama.
+        // Musik + .rpk + watchface: slice = segment persis
+        // (part = 4B header total/index u16LE 1-based + payload).
         let sliceSize = exactSegment ? size : size - 4
         let total = (buffer.count + sliceSize - 1) / sliceSize
         guard total <= 65535 else {
@@ -1265,8 +1265,11 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             logThrottled("faceprep", "← Balasan prepare watchface di luar sesi, diabaikan.")
             return
         }
-        let status = command.message(6)?.message(5)?.varints[1]
-        log("← Prepare watchface: status \(status.map(String.init) ?? "tidak terbaca").")
+        let face = command.message(6)
+        let status = face?.message(5)?.varints[1]
+            ?? face?.message(5)?.varints.values.first
+            ?? face?.varints[1]
+        log("← Prepare watchface: status \(status.map { signed($0) } ?? "tidak terbaca") (status100=\(command.varints[100].map { signed($0) } ?? "-"), face{\(fieldSummary(face))}, prep{\(fieldSummary(face?.message(5)))}).")
         if let status, status != 0 {
             abortInstall("Watch menolak prepare watchface (status \(status)).")
             return
