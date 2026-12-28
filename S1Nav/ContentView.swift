@@ -748,8 +748,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.41)") {
-                    Text("0.2.41: Refresh menu watch sekarang menulis ikon app pihak ketiga ke menu (display items 2/29 baca → 2/30 tulis, entri lama dipertahankan). Tap Refresh, tunggu selesai, cek menu bawah Settings. Tombol Buka di daftar bawah membuka app langsung dari iPhone.")
+                Section("Tes install app ke watch (0.2.42)") {
+                    Text("0.2.42: paket Kalkulator + Maps dikembalikan persis ke versi 0.2.37 (yang ikonnya pernah muncul di menu). Install Kalkulator dulu, cek ikon di menu bawah Settings SEBELUM Install Maps. Jangan hapus app-nya. Tombol Buka/Refresh tetap ada.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
