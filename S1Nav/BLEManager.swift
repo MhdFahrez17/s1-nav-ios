@@ -158,8 +158,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var musicDiagResult = "18/12 —"
     private var musicDiagParts = "seg=- parts 0/0"
     private var musicUploadToken = 0
-    private var lastTurnKey = ""
-    private var lastTurnAt = Date.distantPast
+    /// Notifikasi navigasi yang menunggu auth (auto-connect saat Mulai).
+    private var pendingNavNotification: (title: String, body: String)?
+    private var autoConnectForNav = false
     // Auto-refresh sesi basi sebelum install (Fahrez kena prepare
     // timeout 2x karena sesi auth lama tidak dijawab watch lagi):
     // kalau balasan watch terakhir >45 detik lalu, atau 20/0+prepare
@@ -251,20 +252,81 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.logThrottled("turnhold", "Notifikasi belokan ditahan selama install aplikasi watch.")
                 return
             }
-            // Dedup: belokan yang sama tidak dikirim ulang dalam 30 detik.
-            let key = title + "|" + body
-            if key == self.lastTurnKey, Date().timeIntervalSince(self.lastTurnAt) < 30 {
-                self.logThrottled("turndedup", "Notifikasi belokan sama dalam 30 detik, dilewati (anti-spam).")
-                return
-            }
-            self.lastTurnKey = key
-            self.lastTurnAt = Date()
+            // Anti-spam cukup di NavNotificationPolicy (bucket jarak);
+            // dedup 30 detik di sini pernah menelan notif awal saat
+            // navigasi dimulai ulang, jadi sengaja dihapus.
             self.notificationCounter &+= 1
             self.sendCommand(XiaomiAuth.notificationCommand(
                 id: self.notificationCounter, appName: "S1 Nav", title: title, body: body))
             self.logThrottled("turn", "→ Notifikasi belokan terkirim via BLE: \(title)", interval: 2)
         }
         return true
+    }
+
+    /// Pastikan watch terhubung+auth untuk navigasi. Kalau sudah
+    /// auth, notif langsung terkirim. Kalau belum, notif diantre
+    /// (diganti yang terbaru) dan app connect sendiri: perangkat
+    /// terakhir / FE95 yang sudah terhubung di iOS / scan FE95.
+    /// Return true = terkirim atau antre (jangan fallback lokal).
+    @discardableResult
+    func ensureWatchConnectedForNavigation(title: String, body: String) -> Bool {
+        if isAuthenticated { return sendTurnNotification(title: title, body: body) }
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            if self.phaseInternal == .authenticated {
+                self.notificationCounter &+= 1
+                self.sendCommand(XiaomiAuth.notificationCommand(
+                    id: self.notificationCounter, appName: "S1 Nav",
+                    title: title, body: body))
+                return
+            }
+            self.pendingNavNotification = (title, body)
+            self.autoConnectForNav = true
+            self.log("Navigasi mulai tapi BLE belum auth: notif diantre, auto-connect ke watch… (tutup Mi Fitness kalau lama)")
+            self.startAutoConnectOnQueue()
+        }
+        return true
+    }
+
+    private func startAutoConnectOnQueue() {
+        guard phaseInternal != .authenticated, !phaseInternal.isBusy else { return }
+        if central == nil {
+            central = CBCentralManager(delegate: self, queue: bleQueue)
+        }
+        guard let central, central.state == .poweredOn else {
+            log("Auto-connect menunggu Bluetooth nyala…")
+            return
+        }
+        if let lastDevice {
+            sessionDeviceType = .iOS
+            connectOnQueue(lastDevice)
+            return
+        }
+        if let peripheral = central.retrieveConnectedPeripherals(withServices: [Self.fe95]).first {
+            sessionDeviceType = .iOS
+            connectOnQueue(DiscoveredDevice(
+                id: peripheral.identifier,
+                name: peripheral.name ?? "Xiaomi Watch S1",
+                detail: "Auto-connect navigasi", peripheral: peripheral))
+            return
+        }
+        log("Auto-connect: scan FE95…")
+        scanningInternal = true
+        publishScanning()
+        setPhase(.searching)
+        central.scanForPeripherals(withServices: [Self.fe95],
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        scanTimeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.scanningInternal else { return }
+            self.stopScanOnQueue()
+            if self.pendingNavNotification != nil {
+                self.autoConnectForNav = false
+                self.log("Auto-connect gagal: watch tidak ketemu di scan. Buka tab BLE langsung > Cari Watch S1 > Connect + Tes, lalu Mulai lagi.")
+            }
+        }
+        scanTimeout = work
+        bleQueue.asyncAfter(deadline: .now() + 12, execute: work)
     }
 
     /// Tes manual: SELALU terkirim, bypass dedup 30 detik navigasi.
@@ -680,6 +742,15 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             for command in pending { sendCommand(command) }
             if !pending.isEmpty {
                 log("→ Notifikasi tes terkirim. Cek watch: harus muncul + getar.")
+            }
+            if let nav = pendingNavNotification {
+                pendingNavNotification = nil
+                autoConnectForNav = false
+                notificationCounter &+= 1
+                sendCommand(XiaomiAuth.notificationCommand(
+                    id: notificationCounter, appName: "S1 Nav",
+                    title: nav.title, body: nav.body))
+                log("→ Notifikasi navigasi antrean terkirim setelah auth: \(nav.title)")
             }
             if let resume = pendingInstallAfterRefresh {
                 pendingInstallAfterRefresh = nil
@@ -1517,6 +1588,9 @@ extension BLEManager: CBCentralManagerDelegate {
         let state = central.state
         DispatchQueue.main.async { [weak self] in self?.bluetoothState = state }
         logThrottled("btstate", "Status Bluetooth: \(state.rawValue)", interval: 2)
+        if state == .poweredOn, pendingNavNotification != nil {
+            startAutoConnectOnQueue()
+        }
     }
 
     func centralManager(_ central: CBCentralManager,
@@ -1536,6 +1610,13 @@ extension BLEManager: CBCentralManagerDelegate {
             log("Ketemu scan: \(name) RSSI \(RSSI)")
         }
         publishDiscovered()
+        if autoConnectForNav, pendingNavNotification != nil,
+           phaseInternal == .searching {
+            autoConnectForNav = false
+            sessionDeviceType = .iOS
+            log("Auto-connect: ketemu \(name), connect…")
+            connectOnQueue(device)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {

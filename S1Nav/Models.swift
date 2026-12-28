@@ -173,3 +173,58 @@ func formatDistance(_ meters: Double) -> String {
     let km = meters / 1000
     return String(format: "%.1f km", km).replacingOccurrences(of: ".", with: ",")
 }
+
+
+/// Terjemahkan instruksi MKDirections (sering Inggris walau locale ID)
+/// ke Bahasa Indonesia, nama jalan dipertahankan. Urutan: frasa
+/// panjang dulu supaya tidak tertimpa penggantian kata pendek.
+func indonesianInstruction(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespaces)
+    let phrases: [(String, String)] = [
+        ("At the roundabout, turn right onto", "Di bundaran, belok kanan ke"),
+        ("At the roundabout, turn left onto", "Di bundaran, belok kiri ke"),
+        ("At the roundabout, continue straight onto", "Di bundaran, lurus ke"),
+        ("At the roundabout, take the", "Di bundaran, ambil pintu keluar ke-"),
+        ("exit onto", "menuju"),
+        ("Make a U-turn", "Putar balik"),
+        ("make a U-turn", "putar balik"),
+        ("Turn sharp right onto", "Belok kanan tajam ke"),
+        ("Turn sharp left onto", "Belok kiri tajam ke"),
+        ("Turn slight right onto", "Belok kanan sedikit ke"),
+        ("Turn slight left onto", "Belok kiri sedikit ke"),
+        ("Turn right onto", "Belok kanan ke"),
+        ("Turn left onto", "Belok kiri ke"),
+        ("turn right onto", "belok kanan ke"),
+        ("turn left onto", "belok kiri ke"),
+        ("Keep right onto", "Tetap di kanan ke"),
+        ("Keep left onto", "Tetap di kiri ke"),
+        ("keep right", "tetap di kanan"),
+        ("keep left", "tetap di kiri"),
+        ("Bear right onto", "Condong kanan ke"),
+        ("Bear left onto", "Condong kiri ke"),
+        ("Continue straight onto", "Lurus terus ke"),
+        ("Continue onto", "Lanjut ke"),
+        ("Continue straight", "Lurus terus"),
+        ("Head north on", "Menuju utara lewat"),
+        ("Head south on", "Menuju selatan lewat"),
+        ("Head east on", "Menuju timur lewat"),
+        ("Head west on", "Menuju barat lewat"),
+        ("Head northeast on", "Menuju timur laut lewat"),
+        ("Head northwest on", "Menuju barat laut lewat"),
+        ("Head southeast on", "Menuju tenggara lewat"),
+        ("Head southwest on", "Menuju barat daya lewat"),
+        ("Merge onto", "Gabung ke"),
+        ("Take the exit onto", "Ambil pintu keluar menuju"),
+        ("Take the ramp onto", "Ambil ramp menuju"),
+        ("Destination is on your right", "Tujuan ada di sebelah kanan"),
+        ("Destination is on your left", "Tujuan ada di sebelah kiri"),
+        ("destination is on your right", "tujuan ada di sebelah kanan"),
+        ("destination is on your left", "tujuan ada di sebelah kiri"),
+        ("You have arrived", "Kamu sudah tiba"),
+        ("Arrive at", "Tiba di"),
+        ("onto", "ke"),
+        ("toward", "menuju"),
+    ]
+    for (en, id) in phrases { s = s.replacingOccurrences(of: en, with: id) }
+    return s
+}

@@ -52,6 +52,11 @@ final class NavigationManager: NSObject, ObservableObject {
     @Published var distanceToManeuver: Double?
     /// Judul notifikasi navigasi terakhir yang terkirim (buat UI/log).
     @Published var lastNotificationTitle: String?
+    /// Status notif watch yang selalu tampil di sheet (terkirim/antre).
+    @Published var watchNotificationStatus: String?
+    /// Pin hasil tap POI / long-press peta / lokasi sendiri.
+    @Published var selectedPlace: PlaceResult?
+    @Published var isResolvingPlace = false
     /// True selama tes pendekatan 300→20 m berjalan (label tombol UI).
     @Published var isApproachTestRunning = false
 
@@ -125,6 +130,7 @@ final class NavigationManager: NSObject, ObservableObject {
         destinationName = nil; destinationCoordinate = nil
         totalDistance = 0; expectedTravelTime = 0; currentStepIndex = 0
         distanceToManeuver = nil; lastNotificationTitle = nil
+        watchNotificationStatus = nil; selectedPlace = nil
         statusMessage = "Rute dihapus. Cari tujuan baru bro."
     }
 
@@ -236,7 +242,7 @@ final class NavigationManager: NSObject, ObservableObject {
         components.queryItems = items
         guard let url = components.url else { return [] }
         var request = URLRequest(url: url, timeoutInterval: 10)
-        request.setValue("S1Nav/0.2.34 (iOS; pencarian tempat)", forHTTPHeaderField: "User-Agent")
+        request.setValue("S1Nav/0.2.35 (iOS; pencarian tempat)", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(PhotonResponse.self, from: data)
@@ -303,6 +309,73 @@ final class NavigationManager: NSObject, ObservableObject {
         return Array(unique.prefix(12))
     }
 
+    // MARK: - Pin dari peta (tap POI / long-press / lokasi sendiri)
+
+    /// Tap POI atau long-press di mana saja: jatuhkan pin, lalu
+    /// reverse-geocode nama + alamatnya. Pin tampil duluan supaya
+    /// terasa responsif, alamat menyusul.
+    func selectMapCoordinate(_ coordinate: CLLocationCoordinate2D,
+                             suggestedName: String? = nil) {
+        let provisional = PlaceResult(
+            id: "pin-\(coordinate.latitude),\(coordinate.longitude)",
+            name: suggestedName ?? "Pin lokasi",
+            address: "Mencari alamat…", city: nil,
+            latitude: coordinate.latitude, longitude: coordinate.longitude,
+            source: "pin")
+        selectedPlace = provisional
+        isResolvingPlace = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let location = CLLocation(latitude: coordinate.latitude,
+                                      longitude: coordinate.longitude)
+            let placemarks = try? await CLGeocoder().reverseGeocodeLocation(
+                location, preferredLocale: Locale(identifier: "id_ID"))
+            guard self.selectedPlace?.id == provisional.id else { return }
+            self.isResolvingPlace = false
+            if let mark = placemarks?.first {
+                let name = suggestedName ?? mark.name ?? mark.thoroughfare
+                    ?? "Pin lokasi"
+                let address = [mark.thoroughfare, mark.subLocality,
+                               mark.locality, mark.subAdministrativeArea]
+                    .compactMap { $0 }.filter { !$0.isEmpty }
+                    .joined(separator: ", ")
+                self.selectedPlace = PlaceResult(
+                    id: provisional.id, name: name,
+                    address: address.isEmpty ? "Alamat tidak diketahui" : address,
+                    city: mark.locality ?? mark.subAdministrativeArea,
+                    latitude: coordinate.latitude,
+                    longitude: coordinate.longitude, source: "pin")
+            } else if suggestedName == nil {
+                self.selectedPlace = PlaceResult(
+                    id: provisional.id, name: "Pin lokasi",
+                    address: String(format: "%.5f, %.5f",
+                                    coordinate.latitude, coordinate.longitude),
+                    city: nil, latitude: coordinate.latitude,
+                    longitude: coordinate.longitude, source: "pin")
+            }
+        }
+    }
+
+    /// Tap titik lokasi sendiri: tampilkan info, tanpa tombol rute.
+    func selectOwnLocation() {
+        guard let loc = userLocation else { return }
+        var info = "Kamu di sini"
+        if let accuracy = locationAccuracy {
+            info += " · akurasi ±\(Int(accuracy.rounded())) m"
+        }
+        if let heading = userHeading {
+            info += " · arah \(Int(heading.rounded()))°"
+        }
+        selectedPlace = PlaceResult(
+            id: "own-location", name: "Lokasimu", address: info, city: nil,
+            latitude: loc.latitude, longitude: loc.longitude, source: "own")
+    }
+
+    func clearSelectedPlace() {
+        selectedPlace = nil
+        isResolvingPlace = false
+    }
+
     // MARK: - Rute
 
     func calculateRoute(to item: PlaceResult, mode: TransportMode) async {
@@ -355,7 +428,7 @@ final class NavigationManager: NSObject, ObservableObject {
         totalDistance = route.distance
         expectedTravelTime = route.expectedTravelTime
         let routeSteps = route.steps.filter { !$0.instructions.isEmpty }
-        steps = routeSteps.map { NavStep(instruction: $0.instructions,
+        steps = routeSteps.map { NavStep(instruction: indonesianInstruction($0.instructions),
                                          distanceMeters: $0.distance,
                                          notice: $0.notice) }
         stepEndCoordinates = routeSteps.map { step in
@@ -419,6 +492,9 @@ final class NavigationManager: NSObject, ObservableObject {
         isSimulating = simulate
         currentStepIndex = 0
         navPolicy.reset()
+        // Notif manuver pertama LANGSUNG dikirim berapa pun jaraknya
+        // (800 m pun), tidak menunggu bucket 500 m. Kalau BLE belum
+        // auth, deliver() auto-connect + antre notifnya.
         sendCurrentStepIfNeeded(force: true)
         if simulate {
             statusMessage = "Simulasi jalan: langkah maju tiap 6 detik."
@@ -427,7 +503,10 @@ final class NavigationManager: NSObject, ObservableObject {
                 Task { @MainActor in self?.advanceStep() }
             }
         } else {
-            statusMessage = "Navigasi jalan. Ikuti petunjuk di watch."
+            // Jangan timpa status notif watch dari deliver().
+            if watchNotificationStatus == nil {
+                statusMessage = "Navigasi jalan. Ikuti petunjuk di watch."
+            }
             locationManager.requestWhenInUseAuthorization()
             locationManager.startUpdatingLocation()
         }
@@ -526,15 +605,21 @@ final class NavigationManager: NSObject, ObservableObject {
         if isNavigating {
             speak("\(formatDistance(distanceMeters)) lagi, \(step.instruction)")
         }
-        if ble?.sendTurnNotification(title: formatted.title, body: formatted.body) == true {
-            statusMessage = urgent
-                ? "⚠️ \(formatted.title) — sebentar lagi, watch harus getar."
-                : "Belokan terkirim ke watch via BLE langsung: \(formatted.title)"
-            return
+        if let ble {
+            let wasAuthenticated = ble.isAuthenticated
+            if ble.ensureWatchConnectedForNavigation(
+                title: formatted.title, body: formatted.body) {
+                watchNotificationStatus = wasAuthenticated
+                    ? "Notif watch terkirim: \(formatted.title)"
+                    : "Menghubungkan watch… notif antre: \(formatted.title). Tutup Mi Fitness kalau lama."
+                statusMessage = watchNotificationStatus!
+                return
+            }
         }
         NotificationSender.sendRaw(title: formatted.title, body: formatted.body,
                                    vibrate: vibrateBeforeTurn)
-        statusMessage = "Notifikasi lokal terkirim: \(formatted.title) (BLE belum auth)."
+        watchNotificationStatus = "Notif watch BELUM terkirim (BLE tidak tersedia): \(formatted.title)"
+        statusMessage = watchNotificationStatus!
     }
 
     // MARK: - Tes pendekatan (simulasi hitung mundur ke belokan)

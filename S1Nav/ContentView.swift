@@ -30,6 +30,7 @@ struct NavigationTab: View {
     @State private var followUser = true
     @State private var sheetHeight: CGFloat = 300
     @FocusState private var searchFocused: Bool
+    @State private var selectedFeature: MapFeature?
 
     private let categories: [(String, String)] = [
         ("Restoran", "fork.knife"), ("Kafe", "cup.and.saucer.fill"),
@@ -67,40 +68,78 @@ struct NavigationTab: View {
     }
 
     private var mapView: some View {
-        Map(position: $camera) {
-            ForEach(nav.searchResults) { place in
-                Marker(place.name, systemImage: "mappin", coordinate: place.coordinate)
-                    .tint(.red)
-            }
-            if let polyline = nav.routePolyline {
-                MapPolyline(polyline).stroke(.white, lineWidth: 10)
-                MapPolyline(polyline).stroke(Color(red: 0.1, green: 0.45, blue: 0.95), lineWidth: 6)
-            }
-            if let destination = nav.destinationCoordinate {
-                Marker(nav.destinationName ?? "Tujuan",
-                       systemImage: "flag.fill", coordinate: destination)
-                    .tint(.red)
-            }
-            if let loc = nav.userLocation, let heading = nav.userHeading {
-                Annotation("", coordinate: loc) {
-                    ZStack {
-                        Circle().fill(.blue.opacity(0.2)).frame(width: 46, height: 46)
-                        Image(systemName: "location.north.fill")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(7)
-                            .background(.blue, in: Circle())
-                            .overlay(Circle().stroke(.white, lineWidth: 2.5))
-                            .shadow(radius: 3)
-                            .rotationEffect(.degrees(heading))
+        MapReader { proxy in
+            Map(position: $camera, selection: $selectedFeature) {
+                ForEach(nav.searchResults) { place in
+                    Annotation(place.name, coordinate: place.coordinate) {
+                        Button { nav.selectMapCoordinate(place.coordinate,
+                                                         suggestedName: place.name) } label: {
+                            Image(systemName: "mappin.circle.fill")
+                                .font(.title2).foregroundStyle(.red)
+                                .background(.white, in: Circle())
+                        }
                     }
                 }
-            } else {
-                UserAnnotation()
+                if let polyline = nav.routePolyline {
+                    MapPolyline(polyline).stroke(.white, lineWidth: 10)
+                    MapPolyline(polyline).stroke(Color(red: 0.1, green: 0.45, blue: 0.95), lineWidth: 6)
+                }
+                if let destination = nav.destinationCoordinate {
+                    Marker(nav.destinationName ?? "Tujuan",
+                           systemImage: "flag.fill", coordinate: destination)
+                        .tint(.red)
+                }
+                if let pin = nav.selectedPlace, pin.source == "pin" {
+                    Annotation(pin.name, coordinate: pin.coordinate) {
+                        Image(systemName: "mappin.and.ellipse")
+                            .font(.system(size: 30, weight: .bold))
+                            .foregroundStyle(.red)
+                            .shadow(color: .black.opacity(0.3), radius: 3, y: 2)
+                    }
+                }
+                if let loc = nav.userLocation {
+                    Annotation("Lokasimu", coordinate: loc) {
+                        Button { nav.selectOwnLocation() } label: {
+                            ZStack {
+                                Circle().fill(.blue.opacity(0.2)).frame(width: 46, height: 46)
+                                Image(systemName: "location.north.fill")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(7)
+                                    .background(.blue, in: Circle())
+                                    .overlay(Circle().stroke(.white, lineWidth: 2.5))
+                                    .shadow(radius: 3)
+                                    .rotationEffect(.degrees(nav.userHeading ?? 0))
+                            }
+                        }
+                    }
+                } else {
+                    UserAnnotation()
+                }
+            }
+            .mapStyle(.standard(elevation: .flat, pointsOfInterest: .all))
+            .mapControls { MapCompass(); MapScaleView() }
+            // Long-press di mana saja = jatuhkan pin + reverse geocode.
+            .gesture(
+                LongPressGesture(minimumDuration: 0.45)
+                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .onEnded { value in
+                        if case .second(true, let drag?) = value,
+                           let coordinate = proxy.convert(drag.location, from: .local) {
+                            followUser = false
+                            nav.selectMapCoordinate(coordinate)
+                        }
+                    }
+            )
+            .onChange(of: selectedFeature) { _, feature in
+                // Tap POI bawaan peta (restoran, SPBU, dll).
+                if let feature {
+                    followUser = false
+                    nav.selectMapCoordinate(feature.coordinate,
+                                            suggestedName: feature.title)
+                }
             }
         }
-        .mapStyle(.standard(elevation: .flat, pointsOfInterest: .all))
-        .mapControls { MapCompass(); MapScaleView() }
         .overlay(alignment: .trailing) {
             VStack(spacing: 10) {
                 roundButton(followUser ? "location.fill" : "location",
@@ -134,7 +173,11 @@ struct NavigationTab: View {
     private var searchBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(.gray)
-            TextField("Cari di sini…", text: $nav.searchText)
+            TextField(text: $nav.searchText,
+                      prompt: Text("Cari di sini…").foregroundStyle(.gray)) {
+                Text("Cari di sini…")
+            }
+                .foregroundStyle(.black)
                 .autocorrectionDisabled()
                 .focused($searchFocused)
                 .submitLabel(.search)
@@ -167,7 +210,8 @@ struct NavigationTab: View {
         .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
     }
 
-    private var suggestionsCard: some View {
+    private var suggestionsCard
+        .environment(\.colorScheme, .light): some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(nav.searchSuggestions) { place in
                 Button { pick(place) } label: {
@@ -179,6 +223,7 @@ struct NavigationTab: View {
         .padding(.vertical, 6)
         .background(.white, in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+        .environment(\.colorScheme, .light)
     }
 
     private var categoryChips: some View {
@@ -191,7 +236,7 @@ struct NavigationTab: View {
                     } label: {
                         Label(name, systemImage: icon)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(.black)
                             .padding(.horizontal, 14).padding(.vertical, 8)
                             .background(.white, in: Capsule())
                             .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
@@ -226,6 +271,18 @@ struct NavigationTab: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if let watchStatus = nav.watchNotificationStatus {
+                        Label(watchStatus, systemImage: "applewatch.radiowaves.left.and.right")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(red: 0.05, green: 0.4, blue: 0.25))
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.green.opacity(0.12),
+                                        in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    if let place = nav.selectedPlace {
+                        selectedPlaceCard(place)
+                    }
                     if !nav.routeOptions.isEmpty {
                         routeSection
                     }
@@ -258,12 +315,49 @@ struct NavigationTab: View {
         .frame(height: sheetHeight)
         .background(.white, in: RoundedRectangle(cornerRadius: 24))
         .shadow(color: .black.opacity(0.2), radius: 10, y: -2)
+        .environment(\.colorScheme, .light)
         .padding(.bottom, 4)
+    }
+
+    private func selectedPlaceCard(_ place: PlaceResult) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(place.name)
+                        .font(.headline).foregroundStyle(.black)
+                    Text(place.address)
+                        .font(.subheadline).foregroundStyle(.gray)
+                    if let distance = nav.distanceToUser(place), place.source != "own" {
+                        Text("\(formatDistance(distance)) dari lokasimu")
+                            .font(.caption.bold()).foregroundStyle(.green)
+                    }
+                }
+                Spacer()
+                Button { nav.clearSelectedPlace() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.gray).font(.title3)
+                }
+            }
+            if place.source != "own" {
+                Button {
+                    pick(place)
+                } label: {
+                    Label("Rute ke sini", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent).tint(.blue)
+                .disabled(nav.isResolvingPlace)
+            }
+        }
+        .padding(12)
+        .background(Color.gray.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var routeSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(nav.destinationName ?? "Tujuan").font(.headline)
+            Text(nav.destinationName ?? "Tujuan").font(.headline).foregroundStyle(.black)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(Array(nav.routeOptions.enumerated()), id: \.offset) { idx, option in
@@ -274,7 +368,7 @@ struct NavigationTab: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("\(Int(option.time / 60)) mnt")
                                     .font(.title3.bold())
-                                    .foregroundStyle(idx == nav.selectedRouteIndex ? .blue : .primary)
+                                    .foregroundStyle(idx == nav.selectedRouteIndex ? .blue : .black)
                                 Text("\(formatDistance(option.distance)) · \(option.summary)")
                                     .font(.caption).foregroundStyle(.secondary)
                                 if idx == 0 {
@@ -328,7 +422,7 @@ struct NavigationTab: View {
 
     private var stepsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Langkah rute").font(.subheadline.bold())
+            Text("Langkah rute").font(.subheadline.bold()).foregroundStyle(.black)
             ForEach(Array(nav.steps.enumerated()), id: \.offset) { idx, step in
                 HStack(spacing: 12) {
                     Image(systemName: step.arrowSymbol)
@@ -336,7 +430,7 @@ struct NavigationTab: View {
                         .frame(width: 26)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(step.instruction)
-                            .font(.subheadline)
+                            .font(.subheadline).foregroundStyle(.black)
                             .fontWeight(idx == nav.currentStepIndex ? .bold : .regular)
                         Text(formatDistance(step.distanceMeters))
                             .font(.caption).foregroundStyle(.secondary)
@@ -353,7 +447,7 @@ struct NavigationTab: View {
                 .foregroundStyle(.red).font(.title3)
                 .frame(width: 32)
             VStack(alignment: .leading, spacing: 2) {
-                Text(place.name).foregroundStyle(.primary).font(.body.weight(.medium))
+                Text(place.name).foregroundStyle(.black).font(.body.weight(.medium))
                 if !place.address.isEmpty {
                     Text(place.address).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -653,7 +747,7 @@ struct WatchAppsView: View {
                     }
                 }
                 Section("Eksperimen install app (parkir)") {
-                    Text("Install app ke watch lagi diparkir — fokus 0.2.34: notifikasi navigasi + musik. Tombol di bawah cuma eksperimen lama, tidak usah dipakai.")
+                    Text("Install app ke watch lagi diparkir — fokus 0.2.35: notifikasi navigasi + musik. Tombol di bawah cuma eksperimen lama, tidak usah dipakai.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Install Maps ke Watch S1 (parkir)", systemImage: "map.fill") {
                         ble.installBundledApp(resource: "S1NavMaps.rpk.b64", displayName: "S1 Nav Maps")
