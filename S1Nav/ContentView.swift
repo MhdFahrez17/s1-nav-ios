@@ -30,7 +30,6 @@ struct NavigationTab: View {
     @State private var followUser = true
     @State private var sheetHeight: CGFloat = 300
     @FocusState private var searchFocused: Bool
-    @State private var selectedFeature: MapFeature?
 
     private let categories: [(String, String)] = [
         ("Restoran", "fork.knife"), ("Kafe", "cup.and.saucer.fill"),
@@ -69,7 +68,7 @@ struct NavigationTab: View {
 
     private var mapView: some View {
         MapReader { proxy in
-            Map(position: $camera, selection: $selectedFeature) {
+            Map(position: $camera) {
                 ForEach(nav.searchResults) { place in
                     Annotation(place.name, coordinate: place.coordinate) {
                         Button { nav.selectMapCoordinate(place.coordinate,
@@ -131,14 +130,17 @@ struct NavigationTab: View {
                         }
                     }
             )
-            .onChange(of: selectedFeature) { _, feature in
-                // Tap POI bawaan peta (restoran, SPBU, dll).
-                if let feature {
-                    followUser = false
-                    nav.selectMapCoordinate(feature.coordinate,
-                                            suggestedName: feature.title)
-                }
-            }
+            // Tap POI / titik mana saja: pin + reverse geocode nama
+            // tempatnya (MapFeature selection butuh iOS 18).
+            .simultaneousGesture(
+                SpatialTapGesture()
+                    .onEnded { value in
+                        if let coordinate = proxy.convert(value.location, from: .local) {
+                            followUser = false
+                            nav.selectMapCoordinate(coordinate)
+                        }
+                    }
+            )
         }
         .overlay(alignment: .trailing) {
             VStack(spacing: 10) {
@@ -174,7 +176,7 @@ struct NavigationTab: View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(.gray)
             TextField(text: $nav.searchText,
-                      prompt: Text("Cari di sini…").foregroundStyle(.gray)) {
+                      prompt: Text("Cari di sini…").foregroundColor(.gray)) {
                 Text("Cari di sini…")
             }
                 .foregroundStyle(.black)

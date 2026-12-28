@@ -328,8 +328,7 @@ final class NavigationManager: NSObject, ObservableObject {
             guard let self else { return }
             let location = CLLocation(latitude: coordinate.latitude,
                                       longitude: coordinate.longitude)
-            let placemarks = try? await CLGeocoder().reverseGeocodeLocation(
-                location, preferredLocale: Locale(identifier: "id_ID"))
+            let placemarks = try? await CLGeocoder().reverseGeocodeLocation(location)
             guard self.selectedPlace?.id == provisional.id else { return }
             self.isResolvingPlace = false
             if let mark = placemarks?.first {
