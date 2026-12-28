@@ -160,7 +160,9 @@ enum RPKCommands {
         info.string(1, package.package)
         info.varint(2, UInt64(package.versionCode))
         info.varint(3, UInt64(package.data.count))
-        info.string(5, package.name)
+        // Bugreport Pad 28 Des: prepare stock persis 3 field ini
+        // (payload 45B utk com.example.calculator); field nama 5
+        // yang kita tambah sejak 0.2.43 dicabut, samakan stock.
         var rpk = PBWriter()
         rpk.message(2, info)
         return command(type: 20, subtype: 1, payloadField: 22, payload: rpk)
@@ -198,6 +200,18 @@ enum RPKCommands {
     // kirim saat sync (info sistem, display items, daftar watchface).
     static func systemInfo() -> Data { command(type: 2, subtype: 2) }
     static func displayItems() -> Data { command(type: 2, subtype: 29) }
+
+    /// App layout (bugreport Pad 28 Des): stock get 2/31 bare,
+    /// lalu set 2/41 payload 17B saat "AppLayout Select Item 0"
+    /// sebelum install katalog yang ikonnya muncul. Field layout
+    /// di dalam system(4) belum diketahui; balasan 2/31 dibaca
+    /// BLEManager lalu field yang sama di-echo ke 2/41 layout 0.
+    static func getAppLayout() -> Data { command(type: 2, subtype: 31) }
+    static func setAppLayout(systemField: Int, layout: UInt64 = 0) -> Data {
+        var inner = PBWriter(); inner.varint(1, layout)
+        var system = PBWriter(); system.message(systemField, inner)
+        return command(type: 2, subtype: 41, payloadField: 4, payload: system)
+    }
 
     /// Satu entri menu watch (Gadgetbridge xiaomi.proto):
     /// DisplayItem{code=1, name=2, disabled=3, isSettings=4,

@@ -555,6 +555,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         let steps: [(Double, () -> Data, String)] = [
             (1, { RPKCommands.systemInfo() }, "2/2 info sistem"),
             (2, { RPKCommands.displayItems() }, "2/29 display items"),
+            (2.5, { RPKCommands.getAppLayout() }, "2/31 get app layout"),
             (3, { RPKCommands.listWatchfaces() }, "4/0 daftar watchface"),
         ]
         for (delay, make, label) in steps {
@@ -994,6 +995,22 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             handleInstallResult(command, raw: body)
         case (2, 29):
             handleDisplayItems(command, raw: body)
+        case (2, 31):
+            // Balasan get app layout: cari field pesan di system(4),
+            // echo field itu ke set 2/41 layout 0 (ala stock Pad).
+            let system = command.message(4)
+            log("← [diag] 2/31 app layout raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") system{\(fieldSummary(system))}")
+            if let system {
+                for field in system.blobs.keys.sorted() {
+                    if let inner = system.message(field) {
+                        log("→ [diag] 2/41 set app layout 0 via system field \(field) inner{\(fieldSummary(inner))}")
+                        sendCommand(RPKCommands.setAppLayout(systemField: field))
+                    }
+                }
+            }
+        case (2, 41):
+            log("← [diag] 2/41 set app layout balasan raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") system{\(fieldSummary(command.message(4)))}")
+            publishInstallStatus("App layout di-set (2/41). Cek menu watch di bawah Settings — ikon Kalkulator/Maps muncul?")
         case (2, 30):
             log("← [diag] SET display items 2/30 balasan raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))}")
             publishInstallStatus("Menu watch ditulis ulang (2/30). Cek menu di bawah Settings — ikon Kalkulator/Maps muncul?")
