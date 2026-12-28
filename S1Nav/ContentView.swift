@@ -33,6 +33,7 @@ struct NavigationTab: View {
     @State private var satelliteSnapshot: UIImage?
     @State private var snapshotStatus = ""
     @State private var watchSendStatus = ""
+    @State private var suppressTurnNotif = true
     @FocusState private var searchFocused: Bool
 
     private let categories: [(String, String)] = [
@@ -332,6 +333,9 @@ struct NavigationTab: View {
             if !snapshotStatus.isEmpty {
                 Text(snapshotStatus).font(.caption).foregroundStyle(.secondary)
             }
+            Toggle("Tahan notif belokan saat Maps live", isOn: $suppressTurnNotif)
+                .font(.caption)
+                .onChange(of: suppressTurnNotif) { _, v in ble.suppressTurnNotifDuringMaps = v }
             if !watchSendStatus.isEmpty {
                 Text(watchSendStatus).font(.caption.bold()).foregroundStyle(.blue)
             }
@@ -929,7 +933,7 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Install app ke watch (0.2.54, Maps v23 + Kalendar)") {
+                Section("Install app ke watch (0.2.55, Maps v24 + Kalendar v2)") {
                     Text("IKON: sesudah install, sambungkan watch ke WiFi — ikon menu baru muncul (terbukti 28 Des). Maps v23 + Kalendar baru. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {

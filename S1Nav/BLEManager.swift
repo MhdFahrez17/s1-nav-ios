@@ -190,6 +190,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     // Streaming frame live ke Maps watch (20/8), token buat stop.
     private var mapsStreamToken = 0
     private var mapsStreamFrame: (() -> Data?)?
+    /// 0.2.55: tahan notifikasi belokan selama Maps live stream
+    /// aktif (toggle UI, default ON = tahan).
+    var suppressTurnNotifDuringMaps = true
+    private var mapsStreamActive = false
     // True selama install berjalan: notifikasi belokan ditahan supaya
     // prepare/upload jadi satu-satunya pesan dalam penerbangan.
     private var installActiveFlag = false
@@ -266,6 +270,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         // 20/1 di channel yang sama (timeout 18.15 WIB, 0.2.14).
         // Return true supaya tidak jatuh ke notifikasi lokal iPhone.
         if installActiveFlag { return true }
+        if suppressTurnNotifDuringMaps && mapsStreamActive { return true }
         bleQueue.async { [weak self] in
             guard let self, self.phaseInternal == .authenticated else { return }
             guard self.installStage == .idle else {
@@ -481,6 +486,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             mapsStreamToken += 1
             let token = mapsStreamToken
             mapsStreamFrame = frame
+            mapsStreamActive = true
             log("→ Maps bergerak: launch Maps + stream frame live 20/8 tiap 2 detik (tanpa notifikasi).")
             publishInstallStatus("Maps bergerak di watch: streaming posisi live…")
             // Status connected dulu (20/7) + permission (20/5 lever ikon),
@@ -521,6 +527,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             guard let self else { return }
             self.mapsStreamToken += 1
             self.mapsStreamFrame = nil
+            self.mapsStreamActive = false
             self.log("→ Stream Maps watch berhenti.")
         }
     }
