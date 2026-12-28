@@ -210,10 +210,10 @@ struct NavigationTab: View {
         .padding(.horizontal, 16).padding(.vertical, 13)
         .background(.white, in: Capsule())
         .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+        .environment(\.colorScheme, .light)
     }
 
-    private var suggestionsCard
-        .environment(\.colorScheme, .light): some View {
+    private var suggestionsCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(nav.searchSuggestions) { place in
                 Button { pick(place) } label: {
