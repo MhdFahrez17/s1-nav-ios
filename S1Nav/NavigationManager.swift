@@ -37,6 +37,11 @@ final class NavigationManager: NSObject, ObservableObject {
     @Published var statusMessage = "Cari tujuan dulu bro."
     @Published var userLocation: CLLocationCoordinate2D?
     @Published var userHeading: Double?
+    /// Nama jalan posisi sekarang (reverse geocode), buat Maps watch
+    /// tanpa rute aktif — bukan demo.
+    @Published var currentStreet: String?
+    private var lastGeocodeAt = Date.distantPast
+    private var lastGeocodeLoc: CLLocation?
     @Published var locationAccuracy: Double?
     @Published var locationAuthorized = false
     @Published var destinationCoordinate: CLLocationCoordinate2D?
@@ -122,6 +127,18 @@ final class NavigationManager: NSObject, ObservableObject {
         let f = DateFormatter(); f.locale = Locale(identifier: "id_ID")
         f.dateFormat = "HH.mm"
         return f.string(from: Date().addingTimeInterval(remainingTravelTime))
+    }
+    /// Reverse geocode throttled (15 dtk / 50 m): jalan asli
+    /// posisi sekarang, dipakai frame Maps watch tanpa rute.
+    func updateCurrentStreet(_ loc: CLLocation) {
+        let moved = lastGeocodeLoc.map { loc.distance(from: $0) } ?? 999
+        guard Date().timeIntervalSince(lastGeocodeAt) > 15 || moved > 50 else { return }
+        lastGeocodeAt = Date(); lastGeocodeLoc = loc
+        Task { [weak self] in
+            let marks = try? await CLGeocoder().reverseGeocodeLocation(loc)
+            guard let self, let m = marks?.first else { return }
+            self.currentStreet = m.thoroughfare ?? m.name ?? m.subLocality ?? m.locality
+        }
     }
     func clearRoute() {
         stopNavigation()
@@ -697,6 +714,7 @@ extension NavigationManager: CLLocationManagerDelegate {
         guard let loc = locations.last else { return }
         Task { @MainActor in
             self.userLocation = loc.coordinate
+            self.updateCurrentStreet(loc)
             self.locationAccuracy = loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil
             // Jarak tersisa menuju akhir langkah saat ini = hitung
             // mundur ke manuver berikutnya. Umpankan ke kebijakan

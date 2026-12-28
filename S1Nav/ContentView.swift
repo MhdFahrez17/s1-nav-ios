@@ -241,7 +241,7 @@ struct NavigationTab: View {
             return
         }
         let step = nav.currentStep
-        let street = step?.instruction ?? "Posisi kamu sekarang"
+        let street = step?.instruction ?? nav.currentStreet ?? "Posisi kamu sekarang"
         let dist = Int((nav.distanceToManeuver ?? step?.distanceMeters ?? 0).rounded())
         let turn: String
         switch step?.maneuver {
@@ -265,10 +265,13 @@ struct NavigationTab: View {
             URLQueryItem(name: "remain", value: remain),
             URLQueryItem(name: "heading", value: String(heading)),
         ]
-        _ = comps
+        // 0.2.50 FIX: query launch DULU dibuang (_ = comps) jadi
+        // parameter live/jalan asli tidak pernah sampai watch;
+        // watch tetap demo. Sekarang diteruskan ke launch 20/4.
+        let query = comps.percentEncodedQuery ?? ""
         // Maps BERGERAK di watch: launch + stream frame JSON 20/8.
         // TANPA notifikasi pesan (Fahrez: bukan kirim gambar/pesan).
-        let ok = ble.startMapsLiveStream { [weak nav] in
+        let ok = ble.startMapsLiveStream(query: query) { [weak nav] in
             guard let nav, let l = nav.userLocation else { return nil }
             let st = nav.currentStep
             let turnNow: String
@@ -289,7 +292,7 @@ struct NavigationTab: View {
                 "live": 1,
                 "lat": (l.latitude * 1_000_000).rounded() / 1_000_000,
                 "lon": (l.longitude * 1_000_000).rounded() / 1_000_000,
-                "street": String((st?.instruction ?? "Posisi kamu").prefix(40)),
+                "street": String((st?.instruction ?? nav.currentStreet ?? "Posisi kamu").prefix(40)),
                 "dist": distM, "distM": distM,
                 "turn": turnNow,
                 "eta": etaMin, "etaMin": etaMin,
@@ -301,7 +304,7 @@ struct NavigationTab: View {
         }
         watchSendStatus = ok
             ? "Maps bergerak di watch: streaming posisi live. Cek watch, harusnya peta jalan + LIVE."
-            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v18 di tab Aplikasi watch."
+            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v19 di tab Aplikasi watch."
     }
     private var satelliteSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -926,8 +929,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.49, Maps LIVE + ikon)") {
-                    Text("0.2.49: Install Maps v18 (manifest ikon dibenerin), cek ikon di menu watch. Terus Maps bergerak di watch: harus LIVE + jalan/jarak asli, bukan NaN. Jangan hapus app-nya, jangan reset.")
+                Section("Tes install app ke watch (0.2.50, Maps LIVE + ikon)") {
+                    Text("0.2.50: Install Maps v19, cek ikon di menu watch. Terus Maps bergerak di watch: harus LIVE + jalan asli posisimu + peta kelihatan bergerak. Jangan hapus app-nya, jangan reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()

@@ -470,7 +470,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     /// posisi/jalan/belokan tiap 2 detik via 20/8 interconnect.
     /// TANPA notifikasi pesan. Frame dibuat UI (GPS terbaru).
     @discardableResult
-    func startMapsLiveStream(frame: @escaping () -> Data?) -> Bool {
+    func startMapsLiveStream(query: String = "", frame: @escaping () -> Data?) -> Bool {
         var found = false
         bleQueue.sync {
             guard phaseInternal == .authenticated,
@@ -486,7 +486,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             // lalu launch, frame pertama sesudah app kebuka.
             sendCommand(RPKCommands.syncPhoneAppStatus(package: app.id, sha: app.sha))
             sendCommand(RPKCommands.syncPermissionInfo(package: app.id, sha: app.sha))
-            launchOnQueue(app, retried: false)
+            launchOnQueue(app, retried: false, query: query)
             func tick(_ n: Int) {
                 bleQueue.asyncAfter(deadline: .now() + (n == 0 ? 1.5 : 2)) { [weak self] in
                     guard let self, self.mapsStreamToken == token,
