@@ -244,6 +244,39 @@ enum RPKCommands {
         return command(type: 20, subtype: 4, payloadField: 22, payload: rpk)
     }
 
+    /// Pesan ke app watch (interconnect): 20/8 SEND_PHONE_MESSAGE,
+    /// rpk(22).message_content(9){basic_info(1){package=1,sha=2},
+    /// content(2)=bytes}. AstroBox pb wear_thirdparty_app.proto +
+    /// Gadgetbridge #7204 (20/4 launch, 20/6 status request,
+    /// 20/8 message, 20/7 status sync). Belum terbukti di S1 reguler.
+    static func phoneMessage(package: String, sha: Data, content: Data) -> Data {
+        var basic = PBWriter(); basic.string(1, package); basic.bytes(2, sha)
+        var msg = PBWriter(); msg.message(1, basic); msg.bytes(2, content)
+        var rpk = PBWriter(); rpk.message(9, msg)
+        return command(type: 20, subtype: 8, payloadField: 22, payload: rpk)
+    }
+
+    /// 20/7 SYNC_PHONE_APP_STATUS: rpk(22).app_status(8)
+    /// {basic_info(1), status(2)=1 CONNECTED}. Jawaban 20/6.
+    static func syncPhoneAppStatus(package: String, sha: Data, status: UInt64 = 1) -> Data {
+        var basic = PBWriter(); basic.string(1, package); basic.bytes(2, sha)
+        var st = PBWriter(); st.message(1, basic); st.varint(2, status)
+        var rpk = PBWriter(); rpk.message(8, st)
+        return command(type: 20, subtype: 7, payloadField: 22, payload: rpk)
+    }
+
+    /// 20/5 SYNC_PERMISSION_INFO (lever ikon): rpk(22).
+    /// permission_info_list(7){basic_info(1), grant_permissions(2)[]}.
+    /// Hipotesis: launcher hanya menampilkan app yang permission +
+    /// status phone-app-nya tersync. Belum terbukti.
+    static func syncPermissionInfo(package: String, sha: Data) -> Data {
+        var basic = PBWriter(); basic.string(1, package); basic.bytes(2, sha)
+        var perm = PBWriter(); perm.message(1, basic)
+        for v: UInt64 in [1, 2, 3, 4, 5] { perm.varint(2, v) }
+        var rpk = PBWriter(); rpk.message(7, perm)
+        return command(type: 20, subtype: 5, payloadField: 22, payload: rpk)
+    }
+
     static func deleteApp(package: String, sha: Data) -> Data {
         var del = PBWriter()
         del.string(1, package)

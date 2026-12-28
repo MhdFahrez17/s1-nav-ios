@@ -185,6 +185,9 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var launchToken = 0
     private var launchAwaiting: (app: WatchApp, sentAt: Date, token: Int, retried: Bool)?
     private var installRefreshAllowed = true
+    // Streaming frame live ke Maps watch (20/8), token buat stop.
+    private var mapsStreamToken = 0
+    private var mapsStreamFrame: (() -> Data?)?
     // True selama install berjalan: notifikasi belokan ditahan supaya
     // prepare/upload jadi satu-satunya pesan dalam penerbangan.
     private var installActiveFlag = false
@@ -441,10 +444,59 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                   let app = watchAppsInternal.first(where: { $0.id == "com.fahrez.s1nav.maps" })
             else { return }
             found = true
-            log("→ Kirim posisi asli ke Maps watch (launch + parameter live).")
+            log("→ Buka Maps watch (launch + parameter live).")
             launchOnQueue(app, retried: false, query: query)
         }
         return found
+    }
+
+    /// Maps BERGERAK di watch: launch Maps, lalu stream frame JSON
+    /// posisi/jalan/belokan tiap 2 detik via 20/8 interconnect.
+    /// TANPA notifikasi pesan. Frame dibuat UI (GPS terbaru).
+    @discardableResult
+    func startMapsLiveStream(frame: @escaping () -> Data?) -> Bool {
+        var found = false
+        bleQueue.sync {
+            guard phaseInternal == .authenticated,
+                  let app = watchAppsInternal.first(where: { $0.id == "com.fahrez.s1nav.maps" })
+            else { return }
+            found = true
+            mapsStreamToken += 1
+            let token = mapsStreamToken
+            mapsStreamFrame = frame
+            log("→ Maps bergerak: launch Maps + stream frame live 20/8 tiap 2 detik (tanpa notifikasi).")
+            publishInstallStatus("Maps bergerak di watch: streaming posisi live…")
+            // Status connected dulu (20/7) + permission (20/5 lever ikon),
+            // lalu launch, frame pertama sesudah app kebuka.
+            sendCommand(RPKCommands.syncPhoneAppStatus(package: app.id, sha: app.sha))
+            sendCommand(RPKCommands.syncPermissionInfo(package: app.id, sha: app.sha))
+            launchOnQueue(app, retried: false)
+            func tick(_ n: Int) {
+                bleQueue.asyncAfter(deadline: .now() + (n == 0 ? 1.5 : 2)) { [weak self] in
+                    guard let self, self.mapsStreamToken == token,
+                          self.phaseInternal == .authenticated else { return }
+                    if let data = self.mapsStreamFrame?() {
+                        self.sendCommand(RPKCommands.phoneMessage(
+                            package: app.id, sha: app.sha, content: data))
+                        if n < 3 || n % 10 == 0 {
+                            self.log("→ Frame live #\(n + 1) ke Maps watch (20/8, \(data.count)B).")
+                        }
+                    }
+                    tick(n + 1)
+                }
+            }
+            tick(0)
+        }
+        return found
+    }
+
+    func stopMapsLiveStream() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            self.mapsStreamToken += 1
+            self.mapsStreamFrame = nil
+            self.log("→ Stream Maps watch berhenti.")
+        }
     }
 
     private func launchOnQueue(_ app: WatchApp, retried: Bool, query: String = "") {
@@ -489,6 +541,17 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         log("→ Refresh menu watch (\(reason)): 20/0 → 2/2 → 2/29 → 4/0\(launchApps ? " → 4/1 → 20/4 launch" : "")…")
         publishInstallStatus("Refresh menu watch berjalan… cek menu di bawah Settings sesudahnya.")
         sendCommand(RPKCommands.listApps())
+        // Lever ikon 0.2.46: sync permission 20/5 + status connected
+        // 20/7 tiap app pihak ketiga (hipotesis launcher), lalu 20/0.
+        for (i, app) in watchAppsInternal.enumerated() {
+            bleQueue.asyncAfter(deadline: .now() + 0.4 + Double(i) * 0.4) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated,
+                      self.installStage == .idle else { return }
+                self.log("→ Refresh ikon: 20/5 permission + 20/7 status \(app.name)")
+                self.sendCommand(RPKCommands.syncPermissionInfo(package: app.id, sha: app.sha))
+                self.sendCommand(RPKCommands.syncPhoneAppStatus(package: app.id, sha: app.sha))
+            }
+        }
         let steps: [(Double, () -> Data, String)] = [
             (1, { RPKCommands.systemInfo() }, "2/2 info sistem"),
             (2, { RPKCommands.displayItems() }, "2/29 display items"),
@@ -945,6 +1008,30 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             launchAwaiting = nil
             log("← [diag] Balasan launch 20/4 \(name) sesudah \(elapsed) detik: raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))} rpk{\(fieldSummary(command.message(22)))}")
             publishInstallStatus("Watch menjawab launch \(name) (20/4 status100=\(command.varints[100].map { signed($0) } ?? "-")). Cek layar watch.")
+        case (20, 6):
+            // Watch tanya status phone-app (app buka interconnect):
+            // jawab CONNECTED 20/7 + kirim frame live langsung.
+            let basic = command.message(22)?.message(5)
+            let pkg = basic?.blobs[1].flatMap { String(data: $0, encoding: .utf8) } ?? "?"
+            log("← [diag] 20/6 watch tanya status phone-app \(pkg) raw \(body.count)B rpk{\(fieldSummary(command.message(22)))} — jawab CONNECTED 20/7.")
+            if let app = watchAppsInternal.first(where: { $0.id == pkg }) {
+                sendCommand(RPKCommands.syncPhoneAppStatus(package: app.id, sha: app.sha))
+                if let data = mapsStreamFrame?() {
+                    sendCommand(RPKCommands.phoneMessage(package: app.id, sha: app.sha, content: data))
+                    log("→ Frame live langsung sesudah 20/6 (20/8, \(data.count)B).")
+                }
+            }
+        case (20, 9):
+            let msg = command.message(22)?.message(9)
+            let content = msg?.blobs[2].flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            log("← [diag] 20/9 pesan dari app watch: \(content.prefix(80))")
+            if let app = watchAppsInternal.first(where: { $0.id == "com.fahrez.s1nav.maps" }),
+               let data = mapsStreamFrame?() {
+                sendCommand(RPKCommands.phoneMessage(package: app.id, sha: app.sha, content: data))
+                log("→ Balas frame live ke Maps (20/8, \(data.count)B).")
+            }
+        case (20, 5), (20, 7), (20, 8):
+            log("← [diag] Balasan \(type)/\(subtype) raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") rpk{\(fieldSummary(command.message(22)))}")
         case (2, 2), (4, 1):
             log("← [diag] Refresh balasan \(type)/\(subtype) raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))}")
         case (4, 0):

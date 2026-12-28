@@ -229,7 +229,7 @@ struct NavigationTab: View {
                     ctx.cgContext.strokeEllipse(in: CGRect(x: c.x - d, y: c.y - d, width: d * 2, height: d * 2))
                 }
                 let kb = (satelliteSnapshot?.jpegData(compressionQuality: 0.6)?.count ?? 0) / 1024
-                snapshotStatus = "Satelit posisimu siap (\(kb) KB JPEG). Gambar ke watch: jalur interconnect belum terbukti, jadi yang terkirim sekarang data posisi/jalan asli."
+                snapshotStatus = "Satelit posisimu siap (\(kb) KB JPEG) di iPhone. Di watch petanya vektor bergerak, bukan kirim gambar."
             }
         }
     }
@@ -265,14 +265,36 @@ struct NavigationTab: View {
             URLQueryItem(name: "remain", value: remain),
             URLQueryItem(name: "heading", value: String(heading)),
         ]
-        let query = comps.percentEncodedQuery ?? ""
-        let ok = ble.openMapsWithLiveQuery(query)
-        _ = ble.sendTurnNotification(
-            title: "Posisi kamu",
-            body: "\(String(format: "%.5f, %.5f", loc.latitude, loc.longitude))\n\(street)")
+        _ = comps
+        // Maps BERGERAK di watch: launch + stream frame JSON 20/8.
+        // TANPA notifikasi pesan (Fahrez: bukan kirim gambar/pesan).
+        let ok = ble.startMapsLiveStream { [weak nav] in
+            guard let nav, let l = nav.userLocation else { return nil }
+            let st = nav.currentStep
+            let turnNow: String
+            switch st?.maneuver {
+            case .left, .slightLeft, .sharpLeft: turnNow = "left"
+            case .right, .slightRight, .sharpRight: turnNow = "right"
+            case .uTurnLeft, .uTurnRight: turnNow = "uturn"
+            default: turnNow = "straight"
+            }
+            let obj: [String: Any] = [
+                "live": 1,
+                "lat": String(format: "%.6f", l.latitude),
+                "lon": String(format: "%.6f", l.longitude),
+                "street": String((st?.instruction ?? "Posisi kamu").prefix(40)),
+                "dist": Int((nav.distanceToManeuver ?? st?.distanceMeters ?? 0).rounded()),
+                "turn": turnNow,
+                "eta": Int((nav.remainingTravelTime / 60).rounded()),
+                "remain": String(format: "%.1f", nav.remainingDistance / 1000),
+                "heading": Int(nav.userHeading ?? 0),
+                "speed": 3,
+            ]
+            return try? JSONSerialization.data(withJSONObject: obj)
+        }
         watchSendStatus = ok
-            ? "Posisi asli terkirim, Maps watch dibuka. Cek watch: harusnya LIVE + jalanmu, bukan demo."
-            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v16 di tab Aplikasi watch."
+            ? "Maps bergerak di watch: streaming posisi live. Cek watch, harusnya peta jalan + LIVE."
+            : "Watch belum connect/auth atau Maps belum terinstall. Connect dulu di tab BLE, install Maps v17 di tab Aplikasi watch."
     }
     private var satelliteSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -289,7 +311,7 @@ struct NavigationTab: View {
                     Label("Foto satelit posisiku", systemImage: "camera.fill")
                 }.buttonStyle(.bordered)
                 Button { sendPositionToWatch() } label: {
-                    Label("Kirim posisi ke watch", systemImage: "applewatch")
+                    Label("Maps bergerak di watch", systemImage: "applewatch")
                 }.buttonStyle(.borderedProminent).tint(.blue)
             }
             if let img = satelliteSnapshot {
@@ -897,8 +919,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.45)") {
-                    Text("0.2.45: satelit di tab Navigasi (tombol globe) + Maps watch v16 baca posisi/jalan asli dari tombol Kirim posisi ke watch. Install Maps v16 dulu, lalu di Navigasi tap Kirim posisi ke watch. Jangan hapus app-nya.")
+                Section("Tes install app ke watch (0.2.46)") {
+                    Text("0.2.46: Maps watch v17 petanya BERGERAK (scroll) + stream posisi live dari tombol Maps bergerak di watch, tanpa notifikasi pesan. Install Maps v17 dulu, connect+auth, lalu tap tombol itu di Navigasi. Refresh menu sekalian coba sync permission/status buat ikon. Jangan hapus app-nya.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
