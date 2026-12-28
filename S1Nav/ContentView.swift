@@ -920,7 +920,7 @@ struct WatchAppsView: View {
                     }
                 }
                 Section("Tes install app ke watch (0.2.48, layout kotak/list)") {
-                    Text("0.2.48: tes layout menu — tap Layout list, cek ikon Kalkulator/Maps di menu watch; lalu Layout kotak, cek lagi. Maps v17 bergerak tetap ada. Jangan hapus app-nya.")
+                    Text("0.2.48: tes layout menu menu — tap Layout list, cek ikon Kalkulator/Maps di menu watch; lalu Layout kotak, cek lagi. Maps v17 bergerak tetap ada. Jangan hapus app-nya.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()
