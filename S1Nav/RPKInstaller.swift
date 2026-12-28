@@ -160,6 +160,7 @@ enum RPKCommands {
         info.string(1, package.package)
         info.varint(2, UInt64(package.versionCode))
         info.varint(3, UInt64(package.data.count))
+        info.string(5, package.name)
         var rpk = PBWriter()
         rpk.message(2, info)
         return command(type: 20, subtype: 1, payloadField: 22, payload: rpk)

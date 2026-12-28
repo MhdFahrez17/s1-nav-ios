@@ -748,8 +748,8 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Tes install app ke watch (0.2.42)") {
-                    Text("0.2.42: paket Kalkulator + Maps dikembalikan persis ke versi 0.2.37 (yang ikonnya pernah muncul di menu). Install Kalkulator dulu, cek ikon di menu bawah Settings SEBELUM Install Maps. Jangan hapus app-nya. Tombol Buka/Refresh tetap ada.")
+                Section("Tes install app ke watch (0.2.43)") {
+                    Text("0.2.43: Maps UI baru v14 (peta/banner/ETA lebih jelas), prepare install kini kirim nama app, Refresh tidak lagi membuka app. Install Maps, cek ikon menu, lalu Buka Maps buat lihat UI baru. Jangan hapus app-nya.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
                         ble.refreshWatchMenu()

@@ -395,7 +395,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.publishInstallStatus("Install lain sedang berjalan, tunggu selesai.")
                 return
             }
-            self.refreshLauncherOnQueue(reason: "manual", launchApps: true)
+            self.refreshLauncherOnQueue(reason: "manual", launchApps: false)
         }
     }
 
@@ -1419,7 +1419,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         if code == 0 {
             publishInstallStatus("✅ \(name) terinstall di watch. Refresh menu otomatis…")
             bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.refreshLauncherOnQueue(reason: "sesudah install", launchApps: true)
+                self?.refreshLauncherOnQueue(reason: "sesudah install", launchApps: false)
             }
         } else {
             publishInstallStatus("Install \(name) gagal di watch (code \(code.map(String.init) ?? "?"): 1 error, 2 verifikasi gagal). Kirim log ini ke Ben.")
