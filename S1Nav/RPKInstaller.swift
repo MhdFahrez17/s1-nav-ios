@@ -199,6 +199,7 @@ enum RPKCommands {
     // Refresh launcher: perintah read-only yang stock/Gadgetbridge
     // kirim saat sync (info sistem, display items, daftar watchface).
     static func systemInfo() -> Data { command(type: 2, subtype: 2) }
+    static func systemCommand(subtype: UInt64) -> Data { command(type: 2, subtype: subtype) }
     static func displayItems() -> Data { command(type: 2, subtype: 29) }
 
     /// App layout (bugreport Pad 28 Des): stock get 2/31 bare,

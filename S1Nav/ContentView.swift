@@ -895,6 +895,8 @@ struct WatchAppsView: View {
     @EnvironmentObject var ble: BLEManager
     @State private var showRpkPicker = false
     @State private var appToDelete: BLEManager.WatchApp?
+    @State private var showRestartConfirm = false
+    @State private var showResetConfirm = false
     @State private var showFacePicker = false
     @State private var catalogFaces: [CatalogFace] = []
     @State private var catalogStatus: String?
@@ -936,7 +938,33 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Install app ke watch (0.2.57, Maps v25 denah+navigasi + Kalendar v4)") {
+                Section("Rescue watch (bootloop / crash)") {
+                    Text("Watch stuck logo tapi BLE nyambung? Ganti watchface aktifnya dari sini — itu penyebab crash paling mungkin. Restart/reset di bawah eksperimen: perintah resminya tidak terdokumentasi, watch bisa saja mengabaikan.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("Selamatkan: ganti watchface", systemImage: "lifepreserver") {
+                        ble.rescueSwitchWatchface()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated)
+                    ForEach(Array(ble.watchfaces.enumerated()), id: \.offset) { _, face in
+                        HStack {
+                            Text(face.name + (face.active ? " (aktif)" : ""))
+                            Spacer()
+                            if !face.active {
+                                Button("Pakai") { ble.setWatchface(id: face.id, name: face.name) }
+                                    .disabled(!ble.isAuthenticated)
+                            }
+                        }
+                    }
+                    if let rescue = ble.rescueStatus {
+                        Text(rescue).font(.footnote)
+                    }
+                    Button("Restart watch (eksperimen)", role: .destructive) { showRestartConfirm = true }
+                        .disabled(!ble.isAuthenticated)
+                    Button("Reset pabrik (eksperimen)", role: .destructive) { showResetConfirm = true }
+                        .disabled(!ble.isAuthenticated)
+                }
+                Section("Install app ke watch (0.2.58, Maps v25 + Kalendar v4 + Rescue)") {
                     Text("IKON: sesudah install, sambungkan watch ke WiFi — ikon menu baru muncul (terbukti 28 Des). Maps v23 + Kalendar baru. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
@@ -1134,6 +1162,18 @@ struct WatchAppsView: View {
                     }
                 }
                 Button("Batal", role: .cancel) { appToDelete = nil }
+            }
+            .confirmationDialog("Restart watch sekarang?", isPresented: $showRestartConfirm, titleVisibility: .visible) {
+                Button("Restart watch", role: .destructive) { ble.restartWatchExperiment() }
+                Button("Batal", role: .cancel) {}
+            } message: {
+                Text("Perintah eksperimen, belum terbukti di S1. Data tidak dihapus kalau berhasil.")
+            }
+            .confirmationDialog("Reset pabrik watch?", isPresented: $showResetConfirm, titleVisibility: .visible) {
+                Button("Reset pabrik", role: .destructive) { ble.factoryResetExperiment() }
+                Button("Batal", role: .cancel) {}
+            } message: {
+                Text("Kalau berhasil: semua app, watchface, musik, dan data di watch hilang, auth key berubah dan harus pairing ulang di Mi Fitness. Perintahnya eksperimen, belum terbukti.")
             }
             .fileImporter(isPresented: $showFacePicker,
                           allowedContentTypes: [.data],

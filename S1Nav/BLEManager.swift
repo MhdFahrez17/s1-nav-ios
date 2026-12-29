@@ -74,6 +74,8 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     /// screenshot saja cukup untuk diagnosis, tanpa log.
     @Published var musicDiagStatus: String?
     @Published var watchSongs: [String] = []
+    @Published var watchfaces: [(id: String, name: String, active: Bool)] = []
+    @Published var rescueStatus: String?
     @Published var isInstallingApp = false
     /// EKSPERIMEN gate install: kalau true, auth confirm Connect+Tes
     /// berikutnya memperkenalkan diri sebagai Android (device_type=0)
@@ -147,6 +149,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var listAppsReplied = true
     private var watchAppsInternal: [WatchApp] = []
     private var activeWatchfaceId: String?
+    private var pendingRescueSwitch = false
     // Display items (menu watch) terakhir dari 2/29 + flag: refresh
     // berikutnya menulis ulang 2/30 menambahkan app pihak ketiga
     // yang belum ada di menu.
@@ -620,6 +623,47 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.sendCommand(RPKCommands.listApps())
                 self.publishInstallStatus("Refresh menu selesai. Cek menu watch di bawah Settings — ikon Kalkulator/Maps/Music muncul? Screenshot log [diag] kalau belum.")
             }
+        }
+    }
+
+    /// Rescue bootloop: daftar watchface lalu ganti ke yang tidak aktif
+    /// (watchface aktif yang crash/AOD rusak ditinggalkan).
+    func rescueSwitchWatchface() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Connect + auth dulu bro." }
+                return
+            }
+            self.pendingRescueSwitch = true
+            self.log("→ Rescue: minta daftar watchface 4/0…")
+            self.sendCommand(RPKCommands.listWatchfaces())
+        }
+    }
+    func setWatchface(id: String, name: String) {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else { return }
+            self.log("→ Ganti watchface ke \(name) (4/1)…")
+            self.sendCommand(RPKCommands.setWatchface(id: id))
+        }
+    }
+    /// EKSPERIMEN: tidak ada perintah reboot/reset terdokumentasi di
+    /// Gadgetbridge untuk Xiaomi protobuf. Kandidat system subtype
+    /// dikirim bare; watch mungkin mengabaikan. Rescue utama tetap
+    /// ganti watchface di atas.
+    func restartWatchExperiment() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else { return }
+            self.log("→ Restart watch (eksperimen 2/15)…")
+            self.sendCommand(RPKCommands.systemCommand(subtype: 15))
+            DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Perintah restart terkirim (eksperimen). Watch bereaksi?" }
+        }
+    }
+    func factoryResetExperiment() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else { return }
+            self.log("→ Reset pabrik (eksperimen 2/16)…")
+            self.sendCommand(RPKCommands.systemCommand(subtype: 16))
+            DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Perintah reset terkirim (eksperimen). Watch bereaksi?" }
         }
     }
 
@@ -1468,11 +1512,26 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         log("← [diag] Daftar watchface 4/0 raw \(raw.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") face{\(fieldSummary(face))} list{\(fieldSummary(face?.message(1)))}")
         // watchface(6).watchfaceList(1).watchface(1)[] {id=1,name=2,active=3}
         let entries = face?.message(1)?.blobsList[1] ?? face?.blobsList[1] ?? []
+        var faces: [(id: String, name: String, active: Bool)] = []
         for rawEntry in entries {
             guard let entry = PBMessage(rawEntry),
                   let id = entry.blobs[1].flatMap({ String(data: $0, encoding: .utf8) })
             else { continue }
-            if (entry.varints[3] ?? 0) != 0 { activeWatchfaceId = id }
+            let name = entry.blobs[2].flatMap({ String(data: $0, encoding: .utf8) }) ?? id
+            let active = (entry.varints[3] ?? 0) != 0
+            if active { activeWatchfaceId = id }
+            faces.append((id: id, name: name, active: active))
+        }
+        DispatchQueue.main.async { [weak self] in self?.watchfaces = faces }
+        if pendingRescueSwitch {
+            pendingRescueSwitch = false
+            if let target = faces.first(where: { !$0.active }) {
+                log("→ Rescue: ganti watchface ke \(target.name) (4/1)…")
+                sendCommand(RPKCommands.setWatchface(id: target.id))
+                DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Watchface diganti ke \(target.name). Lihat layar watch." }
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Tidak ada watchface lain di watch. Install watchface .bin yang aman." }
+            }
         }
         log("[diag] Watchface aktif terbaca: \(activeWatchfaceId ?? "tidak ada") (\(entries.count) entri).")
     }
