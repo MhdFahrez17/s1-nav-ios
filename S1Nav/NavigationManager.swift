@@ -140,6 +140,98 @@ final class NavigationManager: NSObject, ObservableObject {
             self.currentStreet = m.thoroughfare ?? m.name ?? m.subLocality ?? m.locality
         }
     }
+    // MARK: - Denah jalan asli buat Maps watch (OSM Overpass)
+    /// Segmen jalan sekitar posisi: (lat1,lon1,lat2,lon2,kelas 2=mayor/1=minor)
+    private var roadSegments: [(Double, Double, Double, Double, Int)] = []
+    private var roadCenter: CLLocationCoordinate2D?
+    private var lastRoadFetchAt = Date.distantPast
+    private var roadFetchInFlight = false
+    private var watchFrameCount = 0
+    func resetWatchDenah() { watchFrameCount = 0 }
+    private func relMeters(_ c: CLLocationCoordinate2D,
+                           from u: CLLocationCoordinate2D) -> (Int, Int) {
+        let dx = (c.longitude - u.longitude) * 111_320 * cos(u.latitude * .pi / 180)
+        let dy = (c.latitude - u.latitude) * 110_540
+        return (Int(dx.rounded()), Int(dy.rounded()))
+    }
+    /// Ambil jalan OSM radius 420 m (throttle: geser >120 m / 60 dtk).
+    func refreshRoadsIfNeeded(_ u: CLLocationCoordinate2D) {
+        let moved = roadCenter.map {
+            CLLocation(latitude: $0.latitude, longitude: $0.longitude)
+                .distance(from: CLLocation(latitude: u.latitude, longitude: u.longitude))
+        } ?? 9999
+        guard !roadFetchInFlight,
+              moved > 120 || Date().timeIntervalSince(lastRoadFetchAt) > 60 else { return }
+        roadFetchInFlight = true; lastRoadFetchAt = Date()
+        let q = "[out:json][timeout:10];way[highway~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|pedestrian|path|footway|cycleway)$\"](around:420,\(u.latitude),\(u.longitude));out geom;"
+        var req = URLRequest(url: URL(string: "https://overpass-api.de/api/interpreter")!)
+        req.httpMethod = "POST"; req.timeoutInterval = 12
+        req.httpBody = ("data=" + (q.addingPercentEncoding(
+            withAllowedCharacters: .alphanumerics) ?? "")).data(using: .utf8)
+        Task { [weak self] in
+            defer { Task { @MainActor in self?.roadFetchInFlight = false } }
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let els = json["elements"] as? [[String: Any]] else { return }
+            var segs: [(Double, Double, Double, Double, Int)] = []
+            for el in els {
+                let hw = (el["tags"] as? [String: Any])?["highway"] as? String ?? ""
+                let major = ["motorway","trunk","primary","secondary","tertiary"].contains(hw)
+                guard let geom = el["geometry"] as? [[String: Any]], geom.count > 1 else { continue }
+                for i in 1..<geom.count {
+                    guard let la1 = geom[i-1]["lat"] as? Double, let lo1 = geom[i-1]["lon"] as? Double,
+                          let la2 = geom[i]["lat"] as? Double, let lo2 = geom[i]["lon"] as? Double
+                    else { continue }
+                    segs.append((la1, lo1, la2, lo2, major ? 2 : 1))
+                }
+            }
+            await MainActor.run {
+                guard let self, !segs.isEmpty else { return }
+                self.roadSegments = segs; self.roadCenter = u
+            }
+        }
+    }
+    /// Field denah buat frame watch. roads dikirim frame awal + tiap
+    /// 15 frame (watch cache); rcx/rcy tiap frame biar denah geser
+    /// ngikutin user. route/dest/man = meter rel. user.
+    func watchDenahFields(user u: CLLocationCoordinate2D) -> [String: Any] {
+        refreshRoadsIfNeeded(u)
+        watchFrameCount += 1
+        var out: [String: Any] = [:]
+        if let c = roadCenter {
+            let (cx, cy) = relMeters(c, from: u)
+            out["rcx"] = cx; out["rcy"] = cy
+            if watchFrameCount <= 3 || watchFrameCount % 15 == 0 {
+                let sorted = roadSegments.sorted { $0.4 > $1.4 }
+                var parts: [String] = []
+                for seg in sorted.prefix(110) {
+                    let a = relMeters(CLLocationCoordinate2D(latitude: seg.0, longitude: seg.1), from: c)
+                    let b = relMeters(CLLocationCoordinate2D(latitude: seg.2, longitude: seg.3), from: c)
+                    parts.append("\(a.0),\(a.1),\(b.0),\(b.1),\(seg.4)")
+                }
+                if !parts.isEmpty { out["roads"] = parts.joined(separator: ";") }
+            }
+        }
+        if let poly = routePolyline, poly.pointCount > 1 {
+            var pts: [String] = []; var last: (Int, Int)?
+            for i in 0..<poly.pointCount {
+                let r = relMeters(poly.points()[i].coordinate, from: u)
+                if abs(r.0) > 460 || abs(r.1) > 460 { continue }
+                if let l = last, abs(r.0 - l.0) + abs(r.1 - l.1) < 18 { continue }
+                pts.append("\(r.0),\(r.1)"); last = r
+                if pts.count >= 45 { break }
+            }
+            out["route"] = pts.joined(separator: ";")
+        } else { out["route"] = "" }
+        if let d = destinationCoordinate {
+            let r = relMeters(d, from: u); out["dest"] = "\(r.0),\(r.1)"
+        } else { out["dest"] = "" }
+        if stepEndCoordinates.indices.contains(currentStepIndex) {
+            let r = relMeters(stepEndCoordinates[currentStepIndex], from: u)
+            out["man"] = "\(r.0),\(r.1)"
+        } else { out["man"] = "" }
+        return out
+    }
     func clearRoute() {
         stopNavigation()
         steps = []; stepEndCoordinates = []; route = nil; routePolyline = nil

@@ -272,6 +272,7 @@ struct NavigationTab: View {
         let query = comps.percentEncodedQuery ?? ""
         // Maps BERGERAK di watch: launch + stream frame JSON 20/8.
         // TANPA notifikasi pesan (Fahrez: bukan kirim gambar/pesan).
+        nav.resetWatchDenah()
         let ok = ble.startMapsLiveStream(query: query) { [weak nav] in
             guard let nav, let l = nav.userLocation else { return nil }
             let st = nav.currentStep
@@ -289,7 +290,7 @@ struct NavigationTab: View {
             let etaMin = max(0, Int((nav.remainingTravelTime / 60).rounded()))
             let remainKm = max(0, (nav.remainingDistance / 1000 * 10).rounded() / 10)
             let headingDeg = Int(nav.userHeading ?? 0)
-            let obj: [String: Any] = [
+            var obj: [String: Any] = [
                 "live": 1,
                 "lat": (l.latitude * 1_000_000).rounded() / 1_000_000,
                 "lon": (l.longitude * 1_000_000).rounded() / 1_000_000,
@@ -301,6 +302,8 @@ struct NavigationTab: View {
                 "heading": headingDeg,
                 "speed": 3,
             ]
+            // Denah jalan OSM + garis rute + marker tujuan/belokan.
+            for (k, v) in nav.watchDenahFields(user: l) { obj[k] = v }
             return try? JSONSerialization.data(withJSONObject: obj)
         }
         watchSendStatus = ok
@@ -933,7 +936,7 @@ struct WatchAppsView: View {
                         ProgressView(value: progress)
                     }
                 }
-                Section("Install app ke watch (0.2.55, Maps v24 + Kalendar v2)") {
+                Section("Install app ke watch (0.2.57, Maps v25 denah+navigasi + Kalendar v4)") {
                     Text("IKON: sesudah install, sambungkan watch ke WiFi — ikon menu baru muncul (terbukti 28 Des). Maps v23 + Kalendar baru. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
