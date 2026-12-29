@@ -964,12 +964,19 @@ struct WatchAppsView: View {
                     if let rescue = ble.rescueStatus {
                         Text(rescue).font(.footnote)
                     }
+                    Button("Coba semua perintah rescue", systemImage: "wrench.and.screwdriver") {
+                        ble.rescueSweepAll()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated)
+                    Button("Hapus watchface aktif (4/2)", role: .destructive) { ble.deleteActiveWatchface() }
+                        .disabled(!ble.isAuthenticated)
                     Button("Restart watch (eksperimen)", role: .destructive) { showRestartConfirm = true }
                         .disabled(!ble.isAuthenticated)
                     Button("Reset pabrik (eksperimen)", role: .destructive) { showResetConfirm = true }
                         .disabled(!ble.isAuthenticated)
                 }
-                Section("Install app ke watch (0.2.58, Maps v25 + Kalendar v4 + Rescue)") {
+                Section("Install app ke watch (0.2.59, Maps v25 + Kalendar v4 + Rescue v2)") {
                     Text("IKON: sesudah install, sambungkan watch ke WiFi — ikon menu baru muncul (terbukti 28 Des). Maps v23 + Kalendar baru. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {

@@ -678,6 +678,71 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Rescue v2: sapu subtype system yang belum dikenal satu-satu,
+    /// jeda 2 detik, semua balasan masuk log. Yang dikenal/dicoba
+    /// dilewati: 1 baterai, 2 info, 15/16 restart/reset (diabaikan),
+    /// 18 find device, 29/30 display items.
+    func rescueSweepAll() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Connect + auth dulu bro." }
+                return
+            }
+            let skip: Set<UInt64> = [1, 2, 15, 16, 18, 29, 30]
+            let subtypes = (UInt64(2)...UInt64(30)).filter { !skip.contains($0) }
+            self.log("→ Rescue v2: sapu \(subtypes.count) perintah system 2/x, jeda 2 dtk…")
+            DispatchQueue.main.async { [weak self] in
+                self?.rescueStatus = "Sapuan rescue jalan. Perhatikan layar watch, screenshot log sesudahnya."
+            }
+            for (i, subtype) in subtypes.enumerated() {
+                self.bleQueue.asyncAfter(deadline: .now() + Double(i) * 2.0) { [weak self] in
+                    guard let self, self.phaseInternal == .authenticated else {
+                        self?.log("← Rescue v2 berhenti di 2/\(subtype): watch disconnect (mungkin restart!).")
+                        return
+                    }
+                    self.log("→ Rescue v2 coba 2/\(subtype)…")
+                    self.sendCommand(RPKCommands.systemCommand(subtype: subtype))
+                }
+            }
+            let end = Double(subtypes.count) * 2.0 + 3
+            self.bleQueue.asyncAfter(deadline: .now() + end) { [weak self] in
+                guard let self else { return }
+                self.log("→ Rescue v2: hapus watchface aktif (4/2) + unpair (1/2) + cek firmware (2/28 ulang)…")
+                if let activeId = self.activeWatchfaceId {
+                    self.log("→ Hapus watchface aktif (4/2)…")
+                    self.sendCommand(RPKCommands.deleteWatchface(id: activeId))
+                } else {
+                    self.log("→ Watchface aktif tidak diketahui, minta daftar 4/0 dulu…")
+                    self.sendCommand(RPKCommands.listWatchfaces())
+                }
+                self.bleQueue.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self, self.phaseInternal == .authenticated else { return }
+                    self.log("→ Rescue v2 coba unpair 1/2…")
+                    self.sendCommand(RPKCommands.rawCommand(type: 1, subtype: 2))
+                }
+                DispatchQueue.main.async { [weak self] in
+                    self?.rescueStatus = "Sapuan selesai. Screenshot log-nya kirim ke Ben."
+                }
+            }
+        }
+    }
+    func deleteActiveWatchface() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else { return }
+            if let activeId = self.activeWatchfaceId {
+                self.log("→ Hapus watchface aktif (4/2)…")
+                self.sendCommand(RPKCommands.deleteWatchface(id: activeId))
+            } else {
+                self.pendingRescueSwitch = false
+                self.log("→ Minta daftar watchface 4/0…")
+                self.sendCommand(RPKCommands.listWatchfaces())
+                DispatchQueue.main.async { [weak self] in
+                    self?.rescueStatus = "Daftar watchface diminta. Tap lagi sesudah daftar tampil."
+                }
+            }
+        }
+    }
+
     func installBundledApp(resource: String, displayName: String) {
         bleQueue.async { [weak self] in
             guard let self else { return }
