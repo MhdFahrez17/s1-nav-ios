@@ -151,6 +151,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     private var watchAppsInternal: [WatchApp] = []
     private var activeWatchfaceId: String?
     private var pendingRescueSwitch = false
+    private var pendingRescueV4Set = false
     // Display items (menu watch) terakhir dari 2/29 + flag: refresh
     // berikutnya menulis ulang 2/30 menambahkan app pihak ketiga
     // yang belum ada di menu.
@@ -689,6 +690,67 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async { [weak self] in
                     self?.rescueStatus = "Rescue v3 selesai. Layar watch berubah? Screenshot log."
                 }
+            }
+        }
+    }
+
+    /// Rescue v4 (0.2.61): set/delete saja tidak tembus (UI crash).
+    /// Urutan: hapus SEMUA watchface dikenal kecuali TVA Tree v3
+    /// aman 700004349 (termasuk crash AOD v4 700004353 + semua
+    /// AOD/concentric/gerak) supaya watch jatuh ke face stock,
+    /// lalu INSTALL ULANG TVA Tree v3 .bin bawaan app (nimpa,
+    /// 4/4 prepare + 22/0 type 16 + upload), sesudah hasil 4/5
+    /// set 700004349 + minta daftar 4/0. Kalau install gagal/
+    /// timeout, tetap set 700004349 (lihat abort/result).
+    func rescueV4InstallSafeFace() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Connect + auth dulu bro." }
+                return
+            }
+            guard self.installStage == .idle else {
+                DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Install lain jalan, tunggu dulu bro." }
+                return
+            }
+            let known: [(String, String)] = [
+                ("700004353", "AOD v4 CRASH"), ("700004352", "AOD v3"),
+                ("700004351", "AOD v2"), ("700004350", "AOD v1"),
+                ("700004348", "TVA Tree v2"), ("700004347", "TVA Tree v1"),
+                ("700004346", "Concentric v6"), ("700004345", "Concentric v5"),
+                ("700004344", "Concentric v4"), ("700004343", "Concentric v3"),
+                ("700004342", "Concentric v2"), ("700004341", "Concentric v1"),
+                ("700004340", "Gerak"), ("700004339", "TVA"),
+                ("700004338", "Iron Man"),
+            ]
+            self.log("→ Rescue v4: hapus \(known.count) watchface dikenal (kecuali TVA Tree v3 aman), lalu install ulang face aman nimpa…")
+            DispatchQueue.main.async { [weak self] in
+                self?.rescueStatus = "Rescue v4 jalan: hapus face lama ±25 dtk, lalu upload face aman 3,8 MB. Perhatikan layar watch."
+            }
+            for (i, face) in known.enumerated() {
+                self.bleQueue.asyncAfter(deadline: .now() + Double(i) * 1.5) { [weak self] in
+                    guard let self, self.phaseInternal == .authenticated else { return }
+                    self.log("→ Rescue v4 hapus \(face.1) id \(face.0) (4/2)…")
+                    self.sendCommand(RPKCommands.deleteWatchface(id: face.0))
+                }
+            }
+            let installAt = Double(known.count) * 1.5 + 3
+            self.bleQueue.asyncAfter(deadline: .now() + installAt) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                guard let url = Bundle.main.url(forResource: "SafeFace.bin.b64", withExtension: "txt"),
+                      let text = try? String(contentsOf: url, encoding: .utf8),
+                      let compressed = Data(base64Encoded: text.filter { !$0.isWhitespace }),
+                      let data = try? (compressed as NSData).decompressed(using: .zlib) as Data,
+                      data.count > 1000000 else {
+                    self.log("→ Rescue v4: face aman bawaan rusak, set buta 700004349 saja…")
+                    self.sendCommand(RPKCommands.setWatchface(id: "700004349"))
+                    return
+                }
+                self.pendingRescueV4Set = true
+                self.log("→ Rescue v4: install ulang TVA Tree v3 aman nimpa (\(data.count) byte, 4/4 + 22/0)…")
+                DispatchQueue.main.async { [weak self] in
+                    self?.rescueStatus = "Rescue v4: upload face aman jalan. Tunggu progress selesai, perhatikan layar watch."
+                }
+                self.installWatchface(data: data, fileName: "tva-tree-fahrez-v3.bin")
             }
         }
     }
@@ -1939,6 +2001,19 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstallStatus(code == 2 || code == 3
             ? "✅ Watchface \(name) terinstall. Cek layar watch."
             : "Install watchface \(name) gagal (code \(code.map(String.init) ?? "?")). Kirim log ini ke Ben.")
+        if pendingRescueV4Set {
+            pendingRescueV4Set = false
+            log("→ Rescue v4: set TVA Tree v3 aman 700004349 (4/1) sesudah install…")
+            sendCommand(RPKCommands.setWatchface(id: "700004349"))
+            bleQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.log("→ Rescue v4: minta daftar 4/0 verifikasi…")
+                self.sendCommand(RPKCommands.listWatchfaces())
+                DispatchQueue.main.async { [weak self] in
+                    self?.rescueStatus = "Rescue v4 selesai. Layar watch berubah? Screenshot log."
+                }
+            }
+        }
     }
 
     private func handleMusicPrepareReply(_ command: PBMessage, raw: Data) {
@@ -2069,6 +2144,18 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         publishInstallProgress(nil)
         publishInstallStatus(message)
         log("Install dibatalkan: \(message)")
+        if pendingRescueV4Set {
+            pendingRescueV4Set = false
+            log("→ Rescue v4: install gagal, tetap set TVA Tree v3 aman 700004349 (4/1) + hapus crash 700004353 (4/2)…")
+            sendCommand(RPKCommands.setWatchface(id: "700004349"))
+            bleQueue.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.sendCommand(RPKCommands.deleteWatchface(id: "700004353"))
+                DispatchQueue.main.async { [weak self] in
+                    self?.rescueStatus = "Rescue v4 install gagal, set buta terkirim. Layar berubah? Screenshot log."
+                }
+            }
+        }
     }
 
     private func armInstallTimeout(seconds: Double, message: String) {
