@@ -523,13 +523,18 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func stopMapsLiveStream() {
-        bleQueue.async { [weak self] in
-            guard let self else { return }
-            self.mapsStreamToken += 1
-            self.mapsStreamFrame = nil
-            self.mapsStreamActive = false
-            self.log("→ Stream Maps watch berhenti.")
-        }
+        bleQueue.async { [weak self] in self?.stopMapsStreamOnQueue() }
+    }
+    /// Wajib di bleQueue. Stream Maps live HARUS berhenti sebelum
+    /// upload apa pun: frame 2 dtk + part 0055 berebut antrean
+    /// write (cap 128) -> part musik tidak pernah ke-ack (diag
+    /// 29 Des: 22/0 status100=1 normal, parts 0/4 macet).
+    private func stopMapsStreamOnQueue() {
+        guard mapsStreamActive else { return }
+        mapsStreamToken += 1
+        mapsStreamFrame = nil
+        mapsStreamActive = false
+        log("→ Stream Maps watch berhenti (upload/install jalan).")
     }
 
     private func launchOnQueue(_ app: WatchApp, retried: Bool, query: String = "") {
@@ -652,6 +657,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.publishInstallStatus("Connect + auth dulu di tab BLE langsung, baru upload musik."); return }
             guard self.installStage == .idle else {
                 self.publishInstallStatus("Upload/install lain sedang berjalan, tunggu selesai dulu."); return }
+            self.stopMapsStreamOnQueue()
             self.enableUploadChannel()
             guard self.channels[Self.v1Upload] != nil else {
                 self.publishInstallStatus("Channel upload 0055 tidak tersedia."); return }
@@ -744,6 +750,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.publishInstallStatus("Install lain sedang berjalan, tunggu selesai dulu.")
                 return
             }
+            self.stopMapsStreamOnQueue()
             self.enableUploadChannel()
             guard self.channels[Self.v1Upload] != nil else {
                 self.publishInstallStatus("Channel upload 0055 tidak tersedia.")
@@ -1274,6 +1281,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             publishInstallStatus("Install lain sedang berjalan, tunggu selesai dulu.")
             return
         }
+        stopMapsStreamOnQueue()
         installRefreshAllowed = allowRefresh
         if allowRefresh, Date().timeIntervalSince(lastWatchReplyAt) > 45 {
             refreshSessionThenInstall(package, reason: "balasan watch terakhir \(Int(Date().timeIntervalSince(lastWatchReplyAt))) detik lalu")
@@ -1660,6 +1668,18 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         let part = uploadParts[uploadIndex]
         step(Self.v1Upload) { $0.send(part) }
+        // Watchdog ack part: macet >15 dtk = abort cepat + diag
+        // jelas (dulu nunggu timeout 120 dtk, parts 0/4).
+        let idx = uploadIndex
+        bleQueue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, self.installStage == .uploading,
+                  self.uploadIndex == idx else { return }
+            if self.installFileType == 52 {
+                self.musicDiagParts = "seg=\(self.expectedSliceLength.map(String.init) ?? "-") parts \(idx)/\(self.uploadParts.count) MACET ack part \(idx + 1)"
+                self.publishMusicDiag()
+            }
+            self.abortInstall("Potongan upload \(idx + 1)/\(self.uploadParts.count) tidak di-ack watch 15 detik. Stream Maps sudah dimatikan otomatis; coba upload lagi. Screenshot baris DIAG MUSIK kirim ke Ben.")
+        }
     }
 
     private func handleInstallResult(_ command: PBMessage, raw: Data) {
