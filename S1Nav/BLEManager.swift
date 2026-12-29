@@ -650,6 +650,48 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             self.sendCommand(RPKCommands.listWatchfaces())
         }
     }
+    /// Rescue v3 (0.2.60): payload set/delete lama salah bentuk.
+    /// ID dikenal dari .bin kita (offset 0x28): crash AOD v4
+    /// 700004353, aman TVA Tree v3 700004349, Iron Man 700004338,
+    /// TVA 700004339. Set buta tanpa nunggu daftar 4/0 (UI crash
+    /// bisa bikin 4/0 tidak dijawab), lalu hapus face crash.
+    func rescueBlindSwitch() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                DispatchQueue.main.async { [weak self] in self?.rescueStatus = "Connect + auth dulu bro." }
+                return
+            }
+            let safe: [(String, String)] = [
+                ("700004349", "TVA Tree v3 (aman)"),
+                ("700004338", "Iron Man (aman)"),
+                ("700004339", "TVA (aman)"),
+            ]
+            self.log("→ Rescue v3: set watchface aman buta (payload 4/1 dibenerin)…")
+            DispatchQueue.main.async { [weak self] in
+                self?.rescueStatus = "Rescue v3 jalan. Perhatikan layar watch ±30 detik."
+            }
+            for (i, face) in safe.enumerated() {
+                self.bleQueue.asyncAfter(deadline: .now() + Double(i) * 6.0) { [weak self] in
+                    guard let self, self.phaseInternal == .authenticated else { return }
+                    self.log("→ Rescue v3 set \(face.1) id \(face.0) (4/1)…")
+                    self.sendCommand(RPKCommands.setWatchface(id: face.0))
+                }
+            }
+            self.bleQueue.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.log("→ Rescue v3 hapus face crash AOD v4 id 700004353 (4/2)…")
+                self.sendCommand(RPKCommands.deleteWatchface(id: "700004353"))
+            }
+            self.bleQueue.asyncAfter(deadline: .now() + 26) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.log("→ Rescue v3 minta daftar 4/0 buat verifikasi…")
+                self.sendCommand(RPKCommands.listWatchfaces())
+                DispatchQueue.main.async { [weak self] in
+                    self?.rescueStatus = "Rescue v3 selesai. Layar watch berubah? Screenshot log."
+                }
+            }
+        }
+    }
     func setWatchface(id: String, name: String) {
         bleQueue.async { [weak self] in
             guard let self, self.phaseInternal == .authenticated else { return }

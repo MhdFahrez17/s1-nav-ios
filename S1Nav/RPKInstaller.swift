@@ -244,17 +244,18 @@ enum RPKCommands {
         return command(type: 2, subtype: 30, payloadField: 4, payload: system)
     }
     static func listWatchfaces() -> Data { command(type: 4, subtype: 0) }
+    /// Gadgetbridge/proto: watchface(6).watchfaceId(2) string LANGSUNG.
+    /// Versi lama membungkus id sebagai message(2){string(1)} — salah
+    /// bentuk, watch mengabaikan set/delete (rescue 0.2.58/59 gagal).
     static func deleteWatchface(id: String) -> Data {
-        var wid = PBWriter(); wid.string(1, id)
-        var face = PBWriter(); face.message(2, wid)
+        var face = PBWriter(); face.string(2, id)
         return command(type: 4, subtype: 2, payloadField: 6, payload: face)
     }
     static func rawCommand(type: UInt64, subtype: UInt64) -> Data {
         command(type: type, subtype: subtype)
     }
     static func setWatchface(id: String) -> Data {
-        var wid = PBWriter(); wid.string(1, id)
-        var face = PBWriter(); face.message(2, wid)
+        var face = PBWriter(); face.string(2, id)
         return command(type: 4, subtype: 1, payloadField: 6, payload: face)
     }
     /// Launch 20/4 (AstroBox): rpk(22).launch_info(6).

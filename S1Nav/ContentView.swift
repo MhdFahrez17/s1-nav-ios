@@ -946,7 +946,12 @@ struct WatchAppsView: View {
                     if let battery = ble.batteryStatus {
                         Text(battery).font(.footnote.bold())
                     }
-                    Button("Selamatkan: ganti watchface", systemImage: "lifepreserver") {
+                    Button("Selamatkan v3: ganti ke watchface aman", systemImage: "lifepreserver") {
+                        ble.rescueBlindSwitch()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!ble.isAuthenticated)
+                    Button("Selamatkan: ganti watchface (dari daftar)", systemImage: "list.bullet") {
                         ble.rescueSwitchWatchface()
                     }
                     .buttonStyle(.borderedProminent)
@@ -976,7 +981,7 @@ struct WatchAppsView: View {
                     Button("Reset pabrik (eksperimen)", role: .destructive) { showResetConfirm = true }
                         .disabled(!ble.isAuthenticated)
                 }
-                Section("Install app ke watch (0.2.59, Maps v25 + Kalendar v4 + Rescue v2)") {
+                Section("Install app ke watch (0.2.60, Maps v25 + Kalendar v4 + Rescue v3)") {
                     Text("IKON: sesudah install, sambungkan watch ke WiFi — ikon menu baru muncul (terbukti 28 Des). Maps v23 + Kalendar baru. Jangan hapus/reset.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Refresh menu watch", systemImage: "arrow.clockwise") {
