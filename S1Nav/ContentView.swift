@@ -941,6 +941,11 @@ struct WatchAppsView: View {
                 Section("Rescue watch (bootloop / crash)") {
                     Text("Watch stuck logo tapi BLE nyambung? Ganti watchface aktifnya dari sini — itu penyebab crash paling mungkin. Restart/reset di bawah eksperimen: perintah resminya tidak terdokumentasi, watch bisa saja mengabaikan.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Button("Cek baterai watch", systemImage: "battery.100") { ble.checkBattery() }
+                        .disabled(!ble.isAuthenticated)
+                    if let battery = ble.batteryStatus {
+                        Text(battery).font(.footnote.bold())
+                    }
                     Button("Selamatkan: ganti watchface", systemImage: "lifepreserver") {
                         ble.rescueSwitchWatchface()
                     }

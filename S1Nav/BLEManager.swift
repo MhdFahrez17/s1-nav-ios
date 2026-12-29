@@ -76,6 +76,7 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var watchSongs: [String] = []
     @Published var watchfaces: [(id: String, name: String, active: Bool)] = []
     @Published var rescueStatus: String?
+    @Published var batteryStatus: String?
     @Published var isInstallingApp = false
     /// EKSPERIMEN gate install: kalau true, auth confirm Connect+Tes
     /// berikutnya memperkenalkan diri sebagai Android (device_type=0)
@@ -628,6 +629,16 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
 
     /// Rescue bootloop: daftar watchface lalu ganti ke yang tidak aktif
     /// (watchface aktif yang crash/AOD rusak ditinggalkan).
+    func checkBattery() {
+        bleQueue.async { [weak self] in
+            guard let self, self.phaseInternal == .authenticated else {
+                DispatchQueue.main.async { [weak self] in self?.batteryStatus = "Connect + auth dulu bro." }
+                return
+            }
+            self.log("→ Cek baterai watch 2/1…")
+            self.sendCommand(RPKCommands.systemCommand(subtype: 1))
+        }
+    }
     func rescueSwitchWatchface() {
         bleQueue.async { [weak self] in
             guard let self, self.phaseInternal == .authenticated else {
@@ -1033,6 +1044,10 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             if keyIndex < candidateKeys.count {
                 KeychainStore.promoteAuthKey(candidateKeys[keyIndex])
             }
+            bleQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.phaseInternal == .authenticated else { return }
+                self.sendCommand(RPKCommands.systemCommand(subtype: 1))
+            }
             log("✅ Auth BLE berhasil (identitas sesi: \(sessionDeviceType.logLabel)). S1 Nav memegang channel; Mi Fitness tidak bisa sync sampai channel dilepas.")
             self.enableUploadChannel()
             let pending = pendingAfterAuth
@@ -1155,6 +1170,23 @@ final class BLEManager: NSObject, ObservableObject, @unchecked Sendable {
             }
         case (20, 5), (20, 7), (20, 8):
             log("← [diag] Balasan \(type)/\(subtype) raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") rpk{\(fieldSummary(command.message(22)))}")
+        case (2, 1), (2, 79):
+            // Baterai: system(4).power.battery{level,state} (Gadgetbridge).
+            // Field persis belum terpetakan di S1: pindai pesan bersarang
+            // cari varint 0...100 sebagai level.
+            var level: UInt64?
+            func scan(_ m: PBMessage?, depth: Int) {
+                guard let m, depth < 4 else { return }
+                for (f, v) in m.varints.sorted(by: { $0.key < $1.key }) where v <= 100 && f <= 3 {
+                    if level == nil { level = v }
+                }
+                for f in m.blobs.keys.sorted() { scan(m.message(f), depth: depth + 1) }
+            }
+            scan(command.message(4), depth: 0)
+            log("← [diag] Baterai 2/\(subtype) raw \(body.count)B level=\(level.map(String.init) ?? "?") system{\(fieldSummary(command.message(4)))}")
+            DispatchQueue.main.async { [weak self] in
+                self?.batteryStatus = level.map { "Baterai watch: \($0)%" } ?? "Baterai tidak terbaca, screenshot log."
+            }
         case (2, 2), (4, 1):
             log("← [diag] Refresh balasan \(type)/\(subtype) raw \(body.count)B status100=\(command.varints[100].map { signed($0) } ?? "-") cmd{\(fieldSummary(command))}")
         case (4, 0):
